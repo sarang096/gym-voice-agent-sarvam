@@ -79,7 +79,7 @@ class Contact(Base):
     campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id"), index=True)
     channel: Mapped[str]  # voice | whatsapp
     purpose: Mapped[str]  # renewal | requested_callback
-    # queued -> sending -> sent -> in_progress -> completed | no_answer | failed
+    # queued -> sending -> sent -> in_progress -> ended (hung up, line free) -> completed | no_answer | failed
     # queued -> skipped (rules said no) ; sending -> not_sent (provider rejected it)
     status: Mapped[str] = mapped_column(default="queued", index=True)
     note: Mapped[str | None]

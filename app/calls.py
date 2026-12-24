@@ -5,8 +5,13 @@ from sqlalchemy.orm import Session
 from . import optout
 from .models import Contact, locked
 
-STATUS = {"in-progress": "in_progress", "completed": "completed", "no-answer": "no_answer", "busy": "no_answer",
-          "failed": "failed", "error": "failed", "stopped": "failed", "canceled": "not_sent", "balance-low": "not_sent"}
+STATUS = {"in-progress": "in_progress", "call-disconnected": "ended", "completed": "completed",
+          "no-answer": "no_answer", "busy": "no_answer", "failed": "failed", "error": "failed", "stopped": "failed",
+          "canceled": "not_sent", "balance-low": "not_sent"}
+# Not final yet. "ended" means hung up: the line is free again, but the transcript comes a few minutes later.
+OPEN = ("sending", "sent", "in_progress", "ended")
+STEP = {"sending": 0, "sent": 1, "in_progress": 2, "ended": 3}  # final statuses rank above all of these
+
 
 def apply_update(db: Session, p: dict) -> bool:
     context = p.get("context_details") or {}
@@ -23,7 +28,8 @@ def apply_update(db: Session, p: dict) -> bool:
     if status == "completed" and p.get("answered_by_voice_mail"):
         status = "no_answer"
     c.provider_id = c.provider_id or p.get("id")
-    if c.status in ("sending", "sent", "in_progress"):
+    # Only move forward: a late "in-progress" must not put a finished call back on the line
+    if c.status in OPEN and STEP.get(status, len(STEP)) > STEP[c.status]:
         c.status, c.note = status, p.get("error_message") or None
     if p.get("transcript") and not c.transcript:
         c.transcript = p["transcript"]

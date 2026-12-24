@@ -109,7 +109,7 @@ const OUTCOME = {
   wants_manager: ["Wants manager", "warn"], do_not_contact: ["Don't contact", "bad"],
 };
 const STATUS = {
-  queued: "Waiting", sending: "Dialling", sent: "Started", in_progress: "On call", completed: "Answered",
+  queued: "Waiting", sending: "Dialling", sent: "Started", in_progress: "On call", ended: "Ended, getting transcript", completed: "Answered",
   no_answer: "No answer", failed: "Failed", skipped: "Skipped", not_sent: "Not sent",
 };
 const pill = (text, kind = "") => `<span class="pill ${kind}">${esc(text)}</span>`;

@@ -184,6 +184,33 @@ def test_concurrent_call_limit(ch):
     assert len(ch.sent) == settings.max_concurrent_calls
 
 
+def test_line_frees_at_hang_up_not_after_processing(ch):
+    for n in range(1, settings.max_concurrent_calls + 2):
+        add(n=n)
+    campaign()
+    dispatcher.tick(Clock.now)
+    assert len(ch.sent) == settings.max_concurrent_calls
+    first = contacts()[0].id
+    hook = lambda **p: client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{first}", **p})
+    hook(status="call-disconnected")  # hung up; Bolna is still processing the call
+    dispatcher.tick(Clock.now)
+    assert len(ch.sent) == settings.max_concurrent_calls + 1  # the next member is called straight away
+    hook(status="in-progress")  # a late event must not put the call back on the line
+    assert contacts()[0].status == "ended"
+    hook(status="completed", transcript="assistant: hi\nuser: not interested")
+    c = contacts()[0]
+    assert c.status == "completed" and "not interested" in c.transcript
+
+
+def test_catch_up_settles_a_hung_up_call_with_no_result(ch):
+    add()
+    cid = start_call()
+    client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{cid}", "status": "call-disconnected"})
+    dispatcher.catch_up(Clock.now + timedelta(days=2))  # dry run: no request to Bolna
+    c = contacts()[0]
+    assert c.status == "completed" and c.note == "no result received"
+
+
 def test_campaign_end_date(ch):
     add(7)
     campaign(runs_for_days=1)

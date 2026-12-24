@@ -16,7 +16,7 @@ from .models import Contact, Heartbeat, InboundMessage, Member, SessionLocal, lo
 
 log = logging.getLogger("dispatcher")
 _lock = threading.Lock()
-LIVE = ("sending", "sent", "in_progress")
+LIVE = ("sending", "sent", "in_progress")  # holds a line; "ended" (hung up, results pending) does not
 BATCH = 200
 
 
@@ -123,7 +123,7 @@ def catch_up(now: datetime | None = None) -> None:
     now = now or utcnow()
     with SessionLocal() as db:
         stuck = db.scalars(select(Contact).where(
-            Contact.channel == "voice", Contact.status.in_(LIVE), Contact.sent_at < now - timedelta(minutes=15))
+            Contact.channel == "voice", Contact.status.in_(calls.OPEN), Contact.sent_at < now - timedelta(minutes=15))
             .order_by(Contact.sent_at).limit(20)).all()
         for c in stuck:
             too_old = c.sent_at < now - timedelta(hours=24)
@@ -136,8 +136,10 @@ def catch_up(now: datetime | None = None) -> None:
             except Exception as e:
                 db.rollback()
                 log.error("Catch-up failed for contact %s: %s", c.id, type(e).__name__)
-            if c.status in LIVE and (too_old or not c.provider_id):
-                c.status, c.note = "failed", "no result received"
+            if c.status in calls.OPEN and (too_old or not c.provider_id):
+                # A call that hung up did connect, so it still counts as answered
+                c.status = "completed" if c.status == "ended" else "failed"
+                c.note = "no result received"
             db.commit()
 
 
