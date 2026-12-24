@@ -1,0 +1,32 @@
+# The production setup on your laptop. In real production, use Supabase instead of "db".
+x-app: &app
+  build: .
+  env_file: .env
+  environment:
+    ENVIRONMENT: production
+    RUN_WORKER_IN_API: "false"
+    DATABASE_URL: postgresql+psycopg://gym:gym@db:5432/gym
+
+services:
+  db:
+    image: postgres:16
+    environment: {POSTGRES_USER: gym, POSTGRES_PASSWORD: gym, POSTGRES_DB: gym}
+    volumes: [data:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "gym"], interval: 3s, retries: 20}
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    depends_on: {db: {condition: service_healthy}}
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+    restart: unless-stopped
+    depends_on: {migrate: {condition: service_completed_successfully}}
+  worker:
+    <<: *app
+    command: python -m app.worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on: {migrate: {condition: service_completed_successfully}}
+
+volumes: {data: {}}
