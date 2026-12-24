@@ -1,0 +1,57 @@
+{
+  "name": "log_outcome",
+  "description": "Call this before ending every call where no offer was accepted. Call it immediately with do_not_contact if the member asks not to be called or messaged.",
+  "pre_call_message": "",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "contact_id": {
+        "type": "string",
+        "description": "The call reference from the Facts section of your instructions. Copy it exactly, character for character. Never make one up."
+      },
+      "outcome": {
+        "type": "string",
+        "enum": [
+          "declined",
+          "moved_away",
+          "callback",
+          "complaint",
+          "wants_manager",
+          "do_not_contact",
+          "undecided"
+        ],
+        "description": "How the call ended"
+      },
+      "reason": {
+        "type": "string",
+        "description": "One short sentence in English. Use 'none' if there is no reason."
+      },
+      "callback_date": {
+        "type": "string",
+        "description": "YYYY-MM-DD if outcome is callback, otherwise 'none'"
+      }
+    },
+    "required": [
+      "contact_id",
+      "outcome",
+      "reason",
+      "callback_date"
+    ]
+  },
+  "key": "custom_task",
+  "value": {
+    "method": "POST",
+    "param": {
+      "contact_id": "%(contact_id)s",
+      "outcome": "%(outcome)s",
+      "reason": "%(reason)s",
+      "callback_date": "%(callback_date)s"
+    },
+    "url": "https://fame-leverage-sulfite.ngrok-free.dev/tools/log-outcome",
+    "api_token": null,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Api-Secret": "YOUR_TOOL_SECRET"
+    }
+  }
+}

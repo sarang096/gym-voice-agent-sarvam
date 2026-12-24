@@ -1,0 +1,139 @@
+[
+  {
+    "name": "get_eligible_offers",
+    "description": "Call this once you know why the member has not renewed. Returns the only offers you may mention.",
+    "pre_call_message": "One moment, let me check.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "contact_id": {
+          "type": "string",
+          "description": "The call reference from the Facts section of your instructions. Copy it exactly, character for character. Never make one up."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "price",
+            "no_time",
+            "travelling",
+            "no_results",
+            "happy",
+            "other"
+          ],
+          "description": "Why they have not renewed"
+        }
+      },
+      "required": [
+        "contact_id",
+        "reason"
+      ]
+    },
+    "key": "custom_task",
+    "value": {
+      "method": "POST",
+      "param": {
+        "contact_id": "%(contact_id)s",
+        "reason": "%(reason)s"
+      },
+      "url": "https://fame-leverage-sulfite.ngrok-free.dev/tools/get-eligible-offers",
+      "api_token": null,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Api-Secret": "YOUR_TOOL_SECRET"
+      }
+    }
+  },
+  {
+    "name": "accept_offer",
+    "description": "Call this only after the member clearly says yes to one specific offer.",
+    "pre_call_message": "Okay, let me update that.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "contact_id": {
+          "type": "string",
+          "description": "The call reference from the Facts section of your instructions. Copy it exactly, character for character. Never make one up."
+        },
+        "offer_id": {
+          "type": "string",
+          "description": "The offer_id returned by get_eligible_offers"
+        }
+      },
+      "required": [
+        "contact_id",
+        "offer_id"
+      ]
+    },
+    "key": "custom_task",
+    "value": {
+      "method": "POST",
+      "param": {
+        "contact_id": "%(contact_id)s",
+        "offer_id": "%(offer_id)s"
+      },
+      "url": "https://fame-leverage-sulfite.ngrok-free.dev/tools/accept-offer",
+      "api_token": null,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Api-Secret": "YOUR_TOOL_SECRET"
+      }
+    }
+  },
+  {
+    "name": "log_outcome",
+    "description": "Call this before ending every call where no offer was accepted. Call it immediately with do_not_contact if the member asks not to be called or messaged.",
+    "pre_call_message": "",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "contact_id": {
+          "type": "string",
+          "description": "The call reference from the Facts section of your instructions. Copy it exactly, character for character. Never make one up."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "declined",
+            "moved_away",
+            "callback",
+            "complaint",
+            "wants_manager",
+            "do_not_contact",
+            "undecided"
+          ],
+          "description": "How the call ended"
+        },
+        "reason": {
+          "type": "string",
+          "description": "One short sentence in English. Use 'none' if there is no reason."
+        },
+        "callback_date": {
+          "type": "string",
+          "description": "YYYY-MM-DD if outcome is callback, otherwise 'none'"
+        }
+      },
+      "required": [
+        "contact_id",
+        "outcome",
+        "reason",
+        "callback_date"
+      ]
+    },
+    "key": "custom_task",
+    "value": {
+      "method": "POST",
+      "param": {
+        "contact_id": "%(contact_id)s",
+        "outcome": "%(outcome)s",
+        "reason": "%(reason)s",
+        "callback_date": "%(callback_date)s"
+      },
+      "url": "https://fame-leverage-sulfite.ngrok-free.dev/tools/log-outcome",
+      "api_token": null,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Api-Secret": "YOUR_TOOL_SECRET"
+      }
+    }
+  }
+]
