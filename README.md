@@ -1,38 +1,96 @@
-# Gym retention agent: backend
+# Comeback: renewal calls for gyms
 
-One backend, two channels: phone calls (Bolna) and WhatsApp. Every outbound
+Many gyms on one platform. Each gym owner signs in with email and password (Supabase Auth), and sees only
+their own gym. The agent reaches members on two channels: phone calls (Bolna) and WhatsApp. Every outbound
 contact goes through `app/policy.py`, and there is no way to force one past it.
 
 ## Run it on your laptop
 
     pip install -r requirements-dev.txt
-    cp .env.example .env          # then fill ADMIN_KEY, TOOL_SECRET, BOLNA_WEBHOOK_SECRET
-    alembic upgrade head          # creates or updates the tables
-    python -m app.seed            # sample data, with made-up phone numbers
+    cp .env.example .env          # then fill SUPABASE_URL, SUPABASE_ANON_KEY, TOOL_SECRET, BOLNA_WEBHOOK_SECRET
+    alembic upgrade head          # creates the tables
+    cd web && npm install && npm run build && cd ..   # builds the website into web/dist
     uvicorn app.main:app --port 8000
 
-Open http://localhost:8000/dashboard and sign in with `ADMIN_KEY` from `.env`. The API is at
-http://localhost:8000/docs. `DRY_RUN=true` logs instead of sending. Before turning it off, start with an
-empty database and add only people who agreed to be contacted.
+Open http://localhost:8000 for the website and http://localhost:8000/docs for the API. `DRY_RUN=true` logs
+instead of sending. Before turning it off, add only people who agreed to be contacted.
+
+To work on the website with instant reload, keep the API running and also run `npm run dev` in `web/`, then
+open http://localhost:5173. It passes `/api` calls to port 8000.
+
+A new owner signs up, then `POST /api/gym` creates their gym with five starter plans.
+`POST /api/gym/sample-members` fills an empty gym with made-up members to try things out.
 
 Or run the production setup locally with Docker: `docker compose up --build`
 
 Tests: `python -m pytest -q`
 
+## Set up Supabase
+
+1. Create a project at supabase.com. Pick the Mumbai region (closest to India).
+2. **Database:** Connect > Session pooler. Copy the string into `DATABASE_URL`, written as
+   `postgresql+psycopg://...` (add `+psycopg`), with your database password filled in. Then run `alembic upgrade head`.
+3. **Sign-in:** copy the Project URL into `SUPABASE_URL`, and the anon or publishable key into `SUPABASE_ANON_KEY`.
+   Both are public by design: the website needs them to show the login form.
+4. Authentication > URL Configuration: set the Site URL to where the website runs, and add it to the Redirect URLs
+   (for example `http://localhost:8000/**`). Password-reset emails link there.
+5. Only if your project still signs with the legacy JWT secret: copy it into `SUPABASE_JWT_SECRET`.
+   New projects sign with asymmetric keys, which the backend fetches by itself.
+
+The backend never sees passwords. Supabase checks them and signs a short-lived token. The website sends the
+token with each request, and `app/security.py` checks its signature, audience and expiry.
+
+A "Continue with Google" button appears by itself once Google is switched on under Authentication > Providers.
+
+## The website
+
+React, Vite and Tailwind, in `web/`. FastAPI serves the built files, so there is one address and no CORS.
+
+| Page | What it's for |
+|---|---|
+| `/` | The landing page, with a sample call and a dashboard preview (both labelled as samples) |
+| `/signup`, `/login`, `/forgot-password` | Sign-in through Supabase |
+| `/onboarding` | Name the gym, then start with sample members or an empty gym |
+| `/app` | Today at a glance: what needs the owner, the renewal funnel, who is due, the latest calls |
+| `/app/members` | Search and filter members; open one to call now, record a desk renewal, or change consent |
+| `/app/campaigns` | Preview who will and won't be contacted (and why), start, watch it run, stop it |
+| `/app/calls` | Every call and message with its transcript, updating by itself |
+| `/app/attention` | Payments to confirm, members on hold, and what members wrote |
+| `/app/plans`, `/app/settings` | The prices the agent may offer, and the gym's calling hours and limits |
+
+The photos are from Unsplash: see `web/src/assets/photos/CREDITS.md`.
+
+## Many gyms
+
+Every row a gym owns carries `gym_id`, and every `/api` request is filtered by the signed-in owner's gym.
+Another gym's member, campaign or offer answers 404, exactly like one that doesn't exist.
+
+- A member's phone is unique within a gym. The same person can belong to two gyms.
+- Opting out of one gym doesn't opt you out of the others. A STOP from a number that is no member anywhere
+  blocks it for every gym.
+- All gyms share one WhatsApp number, so a reply goes to the gym that contacted that number last.
+- All gyms share one Bolna account: `MAX_CONCURRENT_CALLS` caps calls at once across the whole platform,
+  under each gym's own limit.
+- The migration turns on Row Level Security for every table, so nothing is readable through Supabase's
+  public API with the anon key. Only this backend, which owns the tables, can read them.
+
 ## The rules
 
-| Rule | Default | Setting |
+Each gym sets its own on its Settings page (`PATCH /api/gym`). A new gym starts with these:
+
+| Rule | Default | Field |
 |---|---|---|
-| Hours (India time) | 10:00 to 19:00 | `CALL_START_HOUR`, `CALL_END_HOUR` |
-| Days | Monday to Saturday | `ALLOWED_WEEKDAYS` |
-| Only near the renewal date | 7 days before to 7 days after | `DAYS_BEFORE_EXPIRY`, `DAYS_AFTER_EXPIRY` |
-| Gap between contacts, all channels together | 48 hours | `MIN_GAP_HOURS` |
-| Contacts per renewal, all channels together | 3 | `MAX_ATTEMPTS` |
-| Calls the member asked for | 2 per renewal | `MAX_CALLBACKS` |
-| Calls at once | 3 | `MAX_CONCURRENT_CALLS` |
+| Hours, in the gym's timezone | 10:00 to 19:00, Asia/Kolkata | `call_start_hour`, `call_end_hour`, `timezone` |
+| Days | Monday to Saturday | `allowed_weekdays` (0 is Monday) |
+| Only near the renewal date | 7 days before to 7 days after | `days_before_expiry`, `days_after_expiry` |
+| Gap between contacts, all channels together | 48 hours | `min_gap_hours` |
+| Contacts per renewal, all channels together | 3 | `max_attempts` |
+| Calls the member asked for | 2 per renewal | `max_callbacks` |
+| Calls at once | 3, at most `MAX_CONCURRENT_CALLS` | `max_concurrent_calls` |
 | Consent | needed per channel | on each member |
-| Transcripts and messages wiped after | 90 days | `RETENTION_DAYS` |
-| Stop everything | | `OUTBOUND_ENABLED=false`, then restart |
+
+Platform-wide, in `.env`: transcripts and messages are wiped after `RETENTION_DAYS` (90), and
+`OUTBOUND_ENABLED=false` stops everything for every gym after a restart.
 
 A call the member asked for skips the renewal window, the 48-hour gap and the consent flag.
 It still respects opt-outs, holds and hours.
@@ -51,6 +109,7 @@ Something like "don't call me now, call tomorrow" in a message pauses the member
 4. Fill the `BOLNA_` values in `.env`. Leave Bolna's own auto-retry off, because it would skip these rules.
 
 Your backend needs a public HTTPS URL. While developing, use a tunnel such as ngrok.
+`python scripts/check_bolna_tools.py` checks the agent's function settings without placing a call.
 
 ## Connect WhatsApp (Meta Cloud API)
 
@@ -61,7 +120,8 @@ Your backend needs a public HTTPS URL. While developing, use a tunnel such as ng
 
 ## Deploy
 
-Three things run from the same image:
+The Docker image builds the website first, so the API serves it with no extra step. Three things run from
+the same image:
 
 | What | Command |
 |---|---|
@@ -70,14 +130,11 @@ Three things run from the same image:
 | Worker, always on | `python -m app.worker` |
 
 Set `ENVIRONMENT=production` and `RUN_WORKER_IN_API=false`. The app refuses to start while secrets are weak or
-missing. `/docs` is switched off in production.
-
-**Supabase:** use the Session pooler connection string as `DATABASE_URL=postgresql+psycopg://...`. The migration
-turns on Row Level Security, so member data is not readable through Supabase's public API.
+missing, Supabase isn't set, or the database isn't Postgres. `/docs` is switched off in production.
 
 **Monitoring:** point an uptime monitor at `/health/ready`. It fails if the database or the worker is down.
 
-**Keys:** `ADMIN_KEY` gives full access. Keep it on a server and never put it in browser code.
+**Keys:** `TOOL_SECRET` and `BOLNA_WEBHOOK_SECRET` are shared only with Bolna. Owners never see them.
 
 ## Before calling real members
 
@@ -97,9 +154,9 @@ turns on Row Level Security, so member data is not readable through Supabase's p
 
 ## Payments
 
-A "yes" on a call does not extend the plan. It appears under `awaiting_payment` in `GET /needs-attention`.
-Once the gym has the money, call `POST /offers/{offer_id}/mark-paid`. For renewals made at the desk without a
-call, `PATCH /members/{id}` with the new `expiry_date`, or the member will keep getting reminders.
+A "yes" on a call does not extend the plan. It appears under `awaiting_payment` in `GET /api/needs-attention`.
+Once the gym has the money, call `POST /api/offers/{offer_id}/mark-paid`. For renewals made at the desk without a
+call, `PATCH /api/members/{id}` with the new `expiry_date`, or the member will keep getting reminders.
 
 ## Add another channel
 

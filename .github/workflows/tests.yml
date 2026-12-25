@@ -19,3 +19,15 @@ jobs:
       - run: python -m pytest -q
       - run: DATABASE_URL=$PG alembic upgrade head && DATABASE_URL=$PG alembic check && DATABASE_URL=$PG alembic downgrade base
       - run: TEST_DATABASE_URL=$PG python -m pytest -q
+
+  website:
+    runs-on: ubuntu-latest
+    defaults:
+      run: {working-directory: web}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: npm ci --no-audit --no-fund
+      # type-checks every page, then builds the files FastAPI serves
+      - run: npm run build

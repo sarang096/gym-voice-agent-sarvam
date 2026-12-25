@@ -5,3 +5,6 @@
 .pytest_cache
 tests
 .venv
+
+web/node_modules
+web/dist
