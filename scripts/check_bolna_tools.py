@@ -55,12 +55,12 @@ with SessionLocal() as db:
     m = db.get(Member, args.member) if args.member else db.scalar(select(Member).order_by(Member.id))
     if not m:
         sys.exit("No such member")
-    c = Contact(member_id=m.id, channel="voice", purpose="renewal", status="sent", note="tool-check",
+    c = Contact(gym_id=m.gym_id, member_id=m.id, channel="voice", purpose="renewal", status="sent", note="tool-check",
                 for_expiry=m.expiry_date, sent_at=utcnow())
     db.add(c)
     db.commit()
     contact_id = c.id
-print(f"Testing as member {m.id} ({m.name}), throwaway call {contact_id}\n")
+    print(f"Testing as member {m.id} ({m.name}) of {m.gym.name}, throwaway call {contact_id}\n")
 
 values = {"contact_id": contact_id, "reason": "price", "outcome": "undecided", "callback_date": "none"}
 order = ["get_eligible_offers"] + (["accept_offer"] if args.accept else []) + ["log_outcome"]

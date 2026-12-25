@@ -8,25 +8,40 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-os.environ.update(DATABASE_URL=os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/t.db", DRY_RUN="true", OUTBOUND_ENABLED="true",
-                  ADMIN_KEY="a", TOOL_SECRET="t", BOLNA_WEBHOOK_SECRET="b", WHATSAPP_APP_SECRET="w",
-                  WHATSAPP_VERIFY_TOKEN="v")
+JWT_SECRET = "test-only-signing-secret-0123456789abcdef"
+# Every setting the tests depend on, so a developer's own .env can't change the results
+os.environ.update(
+    ENVIRONMENT="development", DRY_RUN="true", OUTBOUND_ENABLED="true", MAX_CONCURRENT_CALLS="10", RETENTION_DAYS="90",
+    DATABASE_URL=os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/t.db",
+    SUPABASE_URL="https://test.supabase.co", SUPABASE_ANON_KEY="anon-key", SUPABASE_JWT_SECRET=JWT_SECRET,
+    TOOL_SECRET="t", BOLNA_WEBHOOK_SECRET="b", BOLNA_API_KEY="", BOLNA_AGENT_ID="", BOLNA_FROM_NUMBER="",
+    WHATSAPP_TOKEN="", WHATSAPP_PHONE_NUMBER_ID="", WHATSAPP_APP_SECRET="w", WHATSAPP_VERIFY_TOKEN="v")
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
-from app import dispatcher, inbound, models, optout, policy, routes
+from app import dispatcher, gyms, inbound, main, models, optout, policy, routes
 from app.channels import registry
 from app.channels.base import Rejected, RetryLater
 from app.config import settings
 from app.main import app
-from app.models import Base, Contact, Member, Offer, Plan, SessionLocal, Suppression, engine
+from app.models import Base, Contact, Gym, GymUser, Member, Plan, SessionLocal, engine
 
 NOON = datetime(2026, 12, 23, 6, 30)  # Wednesday 12:00 in India
-ADMIN, TOOL, BOLNA = {"X-Admin-Key": "a"}, {"X-Api-Secret": "t"}, {"X-Webhook-Secret": "b"}
+TOOL, BOLNA = {"X-Api-Secret": "t"}, {"X-Webhook-Secret": "b"}
 client = TestClient(app)  # not used as a context manager, so the worker thread stays off
+
+
+def signed_in(user="u1", key=JWT_SECRET, **claims):
+    """The header the website sends: a Supabase access token. None drops a claim."""
+    body = {"sub": user, "email": f"{user}@gym.test", "aud": "authenticated", "exp": int(time.time()) + 900, **claims}
+    return {"Authorization": "Bearer " + jwt.encode({k: v for k, v in body.items() if v is not None}, key, "HS256")}
+
+
+OWNER, OTHER = signed_in("u1"), signed_in("u2")  # owners of gym 1 (Iron Temple) and of second_gym()
 
 
 class Clock:
@@ -52,12 +67,16 @@ def fresh(monkeypatch):
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     Clock.now = NOON
-    for mod in (dispatcher, inbound, routes):
+    for mod in (dispatcher, gyms, inbound, routes):
         monkeypatch.setattr(mod, "utcnow", lambda: Clock.now)
     with SessionLocal() as db:
-        db.add_all([Plan(id=1, name="Monthly", price=1800, duration_days=30, max_discount_pct=10),
-                    Plan(id=2, name="Off-peak", price=999, duration_days=30, off_peak=True),
-                    Plan(id=3, name="Annual", price=14000, duration_days=365, max_discount_pct=15)])
+        gym = Gym(name="Iron Temple")  # the defaults: 10:00-19:00 India time, Monday to Saturday, 3 calls at once
+        db.add(gym)
+        db.flush()
+        db.add(GymUser(user_id="u1", gym_id=gym.id, email="u1@gym.test"))
+        db.add_all([Plan(gym_id=gym.id, name="Monthly", price=1800, duration_days=30, max_discount_pct=10),
+                    Plan(gym_id=gym.id, name="Off-peak", price=999, duration_days=30, off_peak=True),
+                    Plan(gym_id=gym.id, name="Annual", price=14000, duration_days=365, max_discount_pct=15)])
         db.commit()
     yield
     engine.dispose()
@@ -71,16 +90,27 @@ def ch(monkeypatch):
     return fake
 
 
-def add(days=3, n=1, **kw):
+def second_gym(user="u2", name="Pulse Fitness") -> int:
     with SessionLocal() as db:
-        m = Member(id=n, name=f"M{n}", phone=f"+9100000000{n:02d}", plan_id=1, expiry_date=NOON.date() + timedelta(days=days),
-                   **{"consent_voice": True, "consent_whatsapp": True, **kw})
-        db.add(m)
+        g = gyms.create_gym(db, user, f"{user}@gym.test", name)
         db.commit()
+        return g.id
 
 
-def campaign(**kw):
-    r = client.post("/campaigns", headers=ADMIN, json={"name": "c", "preview": False, "runs_for_days": 14, **kw})
+def add(days=3, n=1, gym=1, **kw):
+    with SessionLocal() as db:
+        plan = db.scalar(select(Plan.id).where(Plan.gym_id == gym).order_by(Plan.id))
+        db.add(Member(**{"id": n, "gym_id": gym, "name": f"M{n}", "phone": f"+9100000000{n:02d}", "plan_id": plan,
+                         "expiry_date": NOON.date() + timedelta(days=days), "consent_voice": True,
+                         "consent_whatsapp": True, **kw}))
+        db.commit()
+        if engine.dialect.name == "postgresql":  # a hand-picked id leaves Postgres's counter behind
+            db.execute(text("SELECT setval(pg_get_serial_sequence('members', 'id'), (SELECT max(id) FROM members))"))
+            db.commit()
+
+
+def campaign(who=OWNER, **kw):
+    r = client.post("/api/campaigns", headers=who, json={"name": "c", "preview": False, "runs_for_days": 14, **kw})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -93,6 +123,11 @@ def expiry(n=1):
 def why(n=1, channel="voice", purpose="renewal"):
     with SessionLocal() as db:
         return policy.check(db, db.get(Member, n), channel, purpose, Clock.now).code
+
+
+def gym_limit(gym=1):
+    with SessionLocal() as db:
+        return db.get(Gym, gym).max_concurrent_calls
 
 
 def contacts():
@@ -110,9 +145,10 @@ def start_call(n=1):
     return next(c.id for c in contacts() if c.member_id == n and c.status == "sent")
 
 
-def whatsapp(text, n=1, mid="m1", secret=b"w"):
+def whatsapp(text, n=1, mid="m1", secret=b"w", phone=None):
+    sender = (phone or f"+9100000000{n:02d}").lstrip("+")
     body = json.dumps({"entry": [{"changes": [{"value": {"messages": [
-        {"id": mid, "from": f"9100000000{n:02d}", "type": "text", "text": {"body": text}}]}}]}]}).encode()
+        {"id": mid, "from": sender, "type": "text", "text": {"body": text}}]}}]}]}).encode()
     return client.post("/webhooks/whatsapp", content=body,
                        headers={"X-Hub-Signature-256": "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()})
 
@@ -181,20 +217,20 @@ def test_concurrent_call_limit(ch):
         add(n=n)
     campaign()
     dispatcher.tick(Clock.now)
-    assert len(ch.sent) == settings.max_concurrent_calls
+    assert len(ch.sent) == gym_limit() == 3
 
 
 def test_line_frees_at_hang_up_not_after_processing(ch):
-    for n in range(1, settings.max_concurrent_calls + 2):
+    for n in range(1, gym_limit() + 2):
         add(n=n)
     campaign()
     dispatcher.tick(Clock.now)
-    assert len(ch.sent) == settings.max_concurrent_calls
+    assert len(ch.sent) == gym_limit()
     first = contacts()[0].id
     hook = lambda **p: client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{first}", **p})
     hook(status="call-disconnected")  # hung up; Bolna is still processing the call
     dispatcher.tick(Clock.now)
-    assert len(ch.sent) == settings.max_concurrent_calls + 1  # the next member is called straight away
+    assert len(ch.sent) == gym_limit() + 1  # the next member is called straight away
     hook(status="in-progress")  # a late event must not put the call back on the line
     assert contacts()[0].status == "ended"
     hook(status="completed", transcript="assistant: hi\nuser: not interested")
@@ -314,7 +350,7 @@ def test_unclear_message_pauses(ch):
     campaign()
     whatsapp("don't call me now, call tomorrow")
     assert why() == "on_hold"
-    client.post("/members/1/release-hold", headers=ADMIN)
+    client.post("/api/members/1/release-hold", headers=OWNER)
     assert why() == "ok"
 
 
@@ -336,9 +372,9 @@ def test_wants_manager_pauses_until_released(ch):
     add()
     r = tool("log-outcome", contact_id=start_call(), outcome="wants_manager", reason="wants a cheaper plan")
     assert r.json()["ok"] and why() == "on_hold" and contacts()[0].outcome == "wants_manager"
-    held = client.get("/needs-attention", headers=ADMIN).json()["on_hold"]
+    held = client.get("/api/needs-attention", headers=OWNER).json()["on_hold"]
     assert "wants a cheaper plan" in held[0]["on_hold"]
-    client.post("/members/1/release-hold", headers=ADMIN)
+    client.post("/api/members/1/release-hold", headers=OWNER)
     assert why() != "on_hold"  # only the usual gap between calls is left
 
 
@@ -389,8 +425,8 @@ def test_offer_rules_and_acceptance(ch):
     assert tool("accept-offer", contact_id=cid, offer_id=offers[1]["offer_id"]).json()["ok"] is False
     # Nothing is given away before payment, but the reminders stop
     assert expiry() == NOON.date() + timedelta(days=3) and why() == "renewal_already_settled"
-    assert len(client.get("/needs-attention", headers=ADMIN).json()["awaiting_payment"]) == 1
-    paid = lambda: client.post(f"/offers/{offers[0]['offer_id']}/mark-paid", headers=ADMIN).status_code
+    assert len(client.get("/api/needs-attention", headers=OWNER).json()["awaiting_payment"]) == 1
+    paid = lambda: client.post(f"/api/offers/{offers[0]['offer_id']}/mark-paid", headers=OWNER).status_code
     assert paid() == 200 and paid() == 409
     assert expiry() == NOON.date() + timedelta(days=33) and why() == "not_due_yet"
 
@@ -403,9 +439,161 @@ def test_offer_from_another_call_is_refused(ch):
     assert tool("accept-offer", contact_id=b, offer_id=o["offer_id"]).json()["ok"] is False
 
 
+def test_offers_come_from_the_members_own_gym(ch):
+    add(n=1, gym=second_gym())  # on Pulse Fitness's cheapest plan, Off-peak Monthly at ₹1200
+    campaign(who=OTHER)
+    dispatcher.tick(Clock.now)
+    offers = tool("get-eligible-offers", contact_id=contacts()[0].id, reason="price").json()["offers"]
+    assert [o["description"] for o in offers] == ["Off-peak Monthly for 30 days at ₹1080 (10% off)"]
+
+
+# --- signing in, and many gyms ---
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer nonsense"}, {"Authorization": "Basic dTE6cGFzcw=="},
+                                     signed_in(exp=int(time.time()) - 60), signed_in(key="someone-elses-secret-0123456789ab"),
+                                     signed_in(aud="anon"), signed_in(sub=None)])
+def test_sign_in_required(headers):
+    assert client.get("/api/members", headers=headers).status_code == 401
+
+
+def test_sign_in_survives_a_slightly_slow_server_clock():
+    now = int(time.time())
+    assert client.get("/api/me", headers=signed_in(iat=now + 5)).status_code == 200
+    assert client.get("/api/me", headers=signed_in(iat=now + 300)).status_code == 401
+
+
+def test_new_owner_sets_up_their_gym():
+    new = signed_in("u3")
+    assert client.get("/api/me", headers=new).json() == {
+        "user": {"id": "u3", "email": "u3@gym.test"}, "gym": None, "role": None, "dry_run": True}
+    assert client.get("/api/members", headers=new).json()["detail"] == "no_gym"
+    assert client.post("/api/gym", headers=new, json={"name": "Pulse", "timezone": "Mars/Base"}).status_code == 422
+    r = client.post("/api/gym", headers=new, json={"name": "Pulse Fitness"})
+    assert r.status_code == 201 and r.json()["call_start_hour"] == 10
+    assert client.post("/api/gym", headers=new, json={"name": "A second gym"}).status_code == 409
+    plans = client.get("/api/plans", headers=new).json()
+    assert [p["name"] for p in plans] == ["Off-peak Monthly", "Monthly", "Quarterly", "Half-yearly", "Yearly"]
+    assert client.post("/api/gym/sample-members", headers=new).json() == {"added": 7}
+    assert client.post("/api/gym/sample-members", headers=new).status_code == 409
+    assert len(client.get("/api/members", headers=new).json()) == 7
+    assert client.get("/api/members", headers=OWNER).json() == []  # Iron Temple sees none of them
+
+
+def test_gyms_never_see_each_others_data(ch):
+    add(n=1)
+    add(n=2, gym=second_gym())
+    cid = start_call(1)
+    offer = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"][0]
+    tool("accept-offer", contact_id=cid, offer_id=offer["offer_id"])
+    camp = client.get("/api/campaigns", headers=OWNER).json()[0]["id"]
+
+    assert [m["id"] for m in client.get("/api/members", headers=OTHER).json()] == [2]
+    for method, url in [("GET", "/api/members/1"), ("PATCH", "/api/members/1"), ("GET", "/api/members/1/history"),
+                        ("GET", "/api/members/1/can-contact"), ("POST", "/api/members/1/opt-out"),
+                        ("POST", "/api/members/1/left"), ("POST", "/api/members/1/release-hold"),
+                        ("GET", f"/api/campaigns/{camp}"), ("POST", f"/api/campaigns/{camp}/stop"),
+                        ("POST", f"/api/offers/{offer['offer_id']}/mark-paid"), ("PATCH", "/api/plans/1")]:
+        assert client.request(method, url, headers=OTHER, json={}).status_code == 404, url
+    new = {"name": "x", "phone": "+919999999999", "plan_id": 1, "expiry_date": "2027-01-01"}  # gym 1's plan
+    assert client.post("/api/members", headers=OTHER, json=new).status_code == 404
+    assert client.post("/api/contacts", headers=OTHER, json={"member_id": 1}).status_code == 404
+    assert client.get("/api/campaigns", headers=OTHER).json() == client.get("/api/calls", headers=OTHER).json() == []
+    s = client.get("/api/stats", headers=OTHER).json()
+    assert (s["members"], s["calls_made"], s["said_yes"], s["awaiting_payment"]) == (1, 0, 0, 0)
+    assert client.get("/api/needs-attention", headers=OTHER).json()["awaiting_payment"] == []
+    assert len(client.get("/api/needs-attention", headers=OWNER).json()["awaiting_payment"]) == 1
+    assert why(1) == "renewal_already_settled"  # nothing OTHER tried changed gym 1's member
+
+
+def test_opt_out_is_per_gym_unless_not_a_member_anywhere():
+    gym2 = second_gym()
+    add(n=1), add(n=2, gym=gym2, phone="+910000000001")  # the same person, a member of both gyms
+    client.post("/api/members/1/opt-out", headers=OWNER)
+    assert why(1) == "opted_out" and why(2) == "ok"
+    whatsapp("STOP", phone="+919999900000")  # this number isn't a member anywhere
+    add(n=3, phone="+919999900000"), add(n=4, gym=gym2, phone="+919999900000")
+    assert why(3) == why(4) == "opted_out"
+    assert client.get("/api/stats", headers=OWNER).json()["opted_out"] == 1
+
+
+def test_reply_goes_to_the_gym_that_messaged_them(ch):
+    gym2 = second_gym()
+    add(n=1), add(n=2, gym=gym2, phone="+910000000001")
+    campaign(who=OTHER, channel="whatsapp")
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [2]
+    whatsapp("STOP", phone="+910000000001")
+    assert why(2) == "opted_out" and why(1) == "ok"
+
+
+@pytest.mark.parametrize("platform_cap,expected", [(10, (3, 3)), (4, (3, 1))])
+def test_call_limits_per_gym_and_for_the_whole_platform(ch, monkeypatch, platform_cap, expected):
+    monkeypatch.setattr(settings, "max_concurrent_calls", platform_cap)  # all gyms share one Bolna account
+    gym2 = second_gym()
+    for n in range(1, 5):
+        add(n=n), add(n=n + 10, gym=gym2)
+    campaign(), campaign(who=OTHER)
+    dispatcher.tick(Clock.now)
+    on_the_line = lambda g: sum(c.gym_id == g and c.status == "sent" for c in contacts())
+    assert (on_the_line(1), on_the_line(gym2)) == expected
+
+
+def test_closed_or_busy_gyms_are_skipped_without_locking_anything(ch, monkeypatch):
+    claimed, real_claim = [], dispatcher._claim
+    monkeypatch.setattr(dispatcher, "_claim", lambda db, cid, now: claimed.append(cid) or real_claim(db, cid, now))
+    for n in range(1, 6):
+        add(n=n)
+    Clock.now = NOON + timedelta(hours=9)  # 21:00 in India: the gym is closed for calls
+    campaign()
+    dispatcher.tick(Clock.now)
+    assert claimed == []
+    Clock.now = NOON + timedelta(days=1)  # Thursday noon
+    dispatcher.tick(Clock.now)
+    assert len(ch.sent) == len(claimed) == gym_limit()  # the rest wait for a free line
+
+
+def test_each_gym_sets_its_own_rules():
+    add()
+    change = lambda **body: client.patch("/api/gym", headers=OWNER, json=body)
+    assert change(call_start_hour=14).status_code == 200
+    assert why() == "outside_contact_hours"  # noon is now too early for this gym
+    for bad in ({"call_start_hour": 20}, {"max_concurrent_calls": 50}, {"timezone": "America"},
+                {"allowed_weekdays": []}, {"allowed_weekdays": [7]}):
+        assert change(**bad).status_code == 422, bad
+    r = change(timezone="Europe/London", call_start_hour=9, call_end_hour=17, allowed_weekdays=[4, 0, 1, 2, 3])
+    assert r.json()["allowed_weekdays"] == [0, 1, 2, 3, 4] and why() == "outside_contact_hours"  # 06:30 in London
+    Clock.now = NOON + timedelta(hours=3)  # 09:30 in London
+    assert why() == "ok"
+
+
+def test_owner_adds_and_finds_members():
+    body = {"name": "Asha Rao", "phone": "+919812345678", "plan_id": 1, "expiry_date": "2026-12-26", "consent_voice": True}
+    r = client.post("/api/members", headers=OWNER, json=body)
+    assert r.status_code == 201 and r.json()["plan"] == "Monthly" and r.json()["consent_voice"] is True
+    assert client.post("/api/members", headers=OWNER, json=body).status_code == 409
+    assert client.post("/api/members", headers=OWNER, json={**body, "phone": "98123"}).status_code == 422
+    assert [m["name"] for m in client.get("/api/members?q=asha", headers=OWNER).json()] == ["Asha Rao"]
+    assert client.get("/api/members?q=nobody", headers=OWNER).json() == []
+    mid = r.json()["id"]
+    assert client.get(f"/api/members/{mid}/can-contact", headers=OWNER).json()["voice"]["code"] == "ok"
+    with SessionLocal() as db:
+        event = db.scalar(select(models.ConsentEvent))
+        assert (event.gym_id, event.event, event.channel) == (1, "consent_given", "voice")
+
+
+def test_call_now_follows_the_same_rules(ch):
+    add(), add(n=2, consent_voice=False)
+    assert client.post("/api/contacts", headers=OWNER, json={"member_id": 1}).status_code == 202
+    r = client.post("/api/contacts", headers=OWNER, json={"member_id": 2})
+    assert r.status_code == 409 and r.json()["detail"] == {"blocked": "no_voice_consent"}
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1]
+    recent = client.get("/api/calls", headers=OWNER).json()
+    assert (recent[0]["member_name"], recent[0]["status"]) == ("M1", "sent")
+
+
 # --- webhooks and security ---
 def test_secrets_required():
-    assert client.get("/members").status_code == 401
+    assert client.get("/api/members").status_code == 401
     assert tool("log-outcome", contact_id="x", outcome="declined").status_code == 404
     assert client.post("/tools/log-outcome", json={}).status_code == 401
     assert client.post("/webhooks/bolna", json={}).status_code == 401
@@ -441,11 +629,11 @@ def test_real_payloads(monkeypatch):
         monkeypatch.setattr(settings, k, "k")
     with SessionLocal() as db:
         m = db.get(Member, 1)
-        m.plan
         c = Contact(id="c1", purpose="renewal")
         assert [registry._real[n].send_outreach(m, c) for n in policy.CHANNELS] == ["e", "w"]
     call, wa = seen.values()
     assert call["user_data"]["contact_id"] == "c1" and call["retry_config"] == {"enabled": False}
+    assert call["user_data"]["gym_name"] == "Iron Temple"
     assert wa["type"] == "template"
 
 
@@ -453,13 +641,13 @@ def test_real_payloads(monkeypatch):
 def test_unpaid_offer_cannot_be_marked_paid(ch):
     add()
     o = tool("get-eligible-offers", contact_id=start_call(), reason="price").json()["offers"][0]
-    assert client.post(f"/offers/{o['offer_id']}/mark-paid", headers=ADMIN).status_code == 409
+    assert client.post(f"/api/offers/{o['offer_id']}/mark-paid", headers=OWNER).status_code == 409
 
 
 def test_desk_renewal_stops_queued_reminders(ch):
     add()
     campaign()
-    r = client.patch("/members/1", headers=ADMIN, json={"expiry_date": "2027-02-01"})
+    r = client.patch("/api/members/1", headers=OWNER, json={"expiry_date": "2027-02-01"})
     assert r.status_code == 200
     dispatcher.tick(Clock.now)
     assert ch.sent == [] and contacts()[0].note == "not_due_yet"
@@ -493,7 +681,8 @@ def test_consent_history_is_kept():
     add()
     whatsapp("STOP"), whatsapp("START", mid="m2")
     with SessionLocal() as db:
-        assert [e.event for e in db.scalars(select(models.ConsentEvent).order_by(models.ConsentEvent.id))] == ["opted_out", "opted_in"]
+        events = db.scalars(select(models.ConsentEvent).order_by(models.ConsentEvent.id)).all()
+        assert [(e.event, e.gym_id) for e in events] == [("opted_out", 1), ("opted_in", 1)]
 
 
 def test_old_conversations_are_wiped_but_opt_out_stays():
@@ -506,9 +695,9 @@ def test_old_conversations_are_wiped_but_opt_out_stays():
 
 
 def test_production_refuses_unsafe_settings():
-    bad = settings.model_copy(update={"dry_run": False}).problems()
-    assert any("ADMIN_KEY" in p for p in bad) and any("BOLNA_API_KEY" in p for p in bad)
-    good = settings.model_copy(update=dict(admin_key="a" * 24, tool_secret="b" * 24, bolna_webhook_secret="c" * 24,
+    bad = settings.model_copy(update={"dry_run": False, "supabase_url": ""}).problems()
+    assert any("SUPABASE_URL" in p for p in bad) and any("BOLNA_API_KEY" in p for p in bad)
+    good = settings.model_copy(update=dict(tool_secret="b" * 24, bolna_webhook_secret="c" * 24,
         database_url="postgresql+psycopg://x", run_worker_in_api=False, whatsapp_app_secret="", whatsapp_verify_token=""))
     assert good.problems() == []
 
@@ -540,7 +729,7 @@ def test_many_workers_never_exceed_the_limits(ch, monkeypatch):
 
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(claim, [c.id for c in contacts()]))
-    assert len(ch.sent) == settings.max_concurrent_calls
+    assert len(ch.sent) == gym_limit()
 
 
 @pytest.mark.skipif(engine.dialect.name != "postgresql", reason="needs Postgres")
@@ -554,22 +743,35 @@ def test_two_campaigns_racing_contact_a_member_once(ch, monkeypatch):
     assert sorted(ch.sent) == list(range(1, 21))
 
 
-# --- dashboard ---
+# --- dashboard and website ---
 def test_dashboard_numbers_follow_a_call(ch):
     add(), add(n=2)
     cid = start_call()
-    assert [c["total"] for c in client.get("/campaigns", headers=ADMIN).json()] == [2]
+    assert [c["total"] for c in client.get("/api/campaigns", headers=OWNER).json()] == [2]
     offer = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"][0]
     tool("accept-offer", contact_id=cid, offer_id=offer["offer_id"])
-    s = client.get("/stats", headers=ADMIN).json()
+    s = client.get("/api/stats", headers=OWNER).json()
     assert (s["members"], s["calls_made"], s["said_yes"], s["awaiting_payment"], s["renewed"]) == (2, 2, 1, 1, 0)
-    client.post(f"/offers/{offer['offer_id']}/mark-paid", headers=ADMIN)
-    s = client.get("/stats", headers=ADMIN).json()
+    client.post(f"/api/offers/{offer['offer_id']}/mark-paid", headers=OWNER)
+    s = client.get("/api/stats", headers=OWNER).json()
     assert (s["said_yes"], s["awaiting_payment"], s["renewed"]) == (1, 0, 1)
 
 
-def test_dashboard_page_needs_the_key_for_data():
-    assert client.get("/stats").status_code == 401 and client.get("/campaigns").status_code == 401
-    page = client.get("/dashboard")
-    assert page.status_code == 200 and "X-Admin-Key" in page.text
-    assert client.get("/", follow_redirects=False).headers["location"] == "/dashboard"
+def test_website_is_served_without_hiding_the_api(tmp_path, monkeypatch):
+    web = tmp_path / "dist"
+    (web / "assets").mkdir(parents=True)
+    (web / "index.html").write_text("<div id=root></div>")
+    (web / "assets" / "app-1a2b.js").write_text("console.log(1)")
+    (tmp_path / "secret.txt").write_text("not for the web")
+    monkeypatch.setattr(main, "WEB", web.resolve())
+    for page in ("/", "/login", "/app/members/3", "/%2e%2e/secret.txt"):
+        r = client.get(page)
+        assert r.status_code == 200 and "root" in r.text, page
+    r = client.get("/assets/app-1a2b.js")
+    assert "console" in r.text and "immutable" in r.headers["cache-control"]
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert client.get("/api/not-a-thing").status_code == 404
+    assert client.get("/api/stats").status_code == 401
+    assert client.get("/api/config").json() == {"supabase_url": "https://test.supabase.co", "supabase_anon_key": "anon-key"}
+    monkeypatch.setattr(main, "WEB", tmp_path / "missing")
+    assert client.get("/").status_code == 503

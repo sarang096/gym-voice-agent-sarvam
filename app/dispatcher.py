@@ -12,7 +12,7 @@ from . import calls, policy
 from .channels.base import Rejected, RetryLater
 from .channels.registry import get_channel
 from .config import settings
-from .models import Contact, Heartbeat, InboundMessage, Member, SessionLocal, locked, utcnow
+from .models import Contact, Gym, Heartbeat, InboundMessage, Member, SessionLocal, locked, utcnow
 
 log = logging.getLogger("dispatcher")
 _lock = threading.Lock()
@@ -22,17 +22,22 @@ BATCH = 200
 
 def enqueue(db: Session, member: Member, channel: str, purpose: str, *, campaign_id=None,
             not_before=None, not_after=None) -> Contact:
-    c = Contact(member_id=member.id, channel=channel, purpose=purpose, campaign_id=campaign_id,
+    c = Contact(gym_id=member.gym_id, member_id=member.id, channel=channel, purpose=purpose, campaign_id=campaign_id,
                 for_expiry=member.expiry_date, not_before=not_before, not_after=not_after)
     db.add(c)
     db.flush()
     return c
 
 
-def _live_calls(db: Session, now: datetime, member_id: int | None = None) -> int:
+def _live_calls(db: Session, now: datetime, *, member_id: int | None = None, gym_id: int | None = None) -> int:
+    """Calls on the line: for one member, one gym, or (no filter) the whole shared Bolna account."""
     q = select(func.count(Contact.id)).where(
         Contact.channel == "voice", Contact.status.in_(LIVE), Contact.sent_at > now - timedelta(minutes=15))
-    return db.scalar(q.where(Contact.member_id == member_id) if member_id else q)
+    if member_id:
+        q = q.where(Contact.member_id == member_id)
+    if gym_id:
+        q = q.where(Contact.gym_id == gym_id)
+    return db.scalar(q)
 
 
 def _claim(db: Session, contact_id: str, now: datetime) -> Contact | None:
@@ -50,7 +55,8 @@ def _claim(db: Session, contact_id: str, now: datetime) -> Contact | None:
         if c.not_after and now > c.not_after:
             c.status, c.note = "skipped", "campaign_ended"
         elif c.channel == "voice" and (_live_calls(db, now) >= settings.max_concurrent_calls
-                                       or _live_calls(db, now, member.id)):
+                                       or _live_calls(db, now, gym_id=member.gym_id) >= member.gym.max_concurrent_calls
+                                       or _live_calls(db, now, member_id=member.id)):
             pass  # stays queued, a line will free up
         else:
             d = policy.check(db, member, c.channel, c.purpose, now)
@@ -89,30 +95,38 @@ def process(db: Session, contact_id: str, now: datetime | None = None) -> bool:
         c.status, c.note = status, note
         if status == "queued":
             c.sent_at, c.not_before = None, now + timedelta(minutes=10)
-            if policy.is_suppressed(db, c.member.phone):  # opted out while we were trying
+            if policy.is_suppressed(db, c.gym_id, c.member.phone):  # opted out while we were trying
                 c.status, c.note = "skipped", "opted_out"
     db.commit()
     return healthy
 
 
 def tick(now: datetime | None = None) -> None:
+    """Each gym has its own calling hours and call limit, so the queue never pauses for everyone:
+    a contact waits while its own gym is closed or busy. These are quick skips only; _claim()
+    checks every rule again under a lock before anything goes out."""
     now = now or utcnow()
-    if not settings.outbound_enabled or not policy.in_contact_hours(now):
+    if not settings.outbound_enabled:
         return
-    paused: set[str] = set()
+    paused: set[str] = set()  # channels that can't take more right now
+    busy: set[int] = set()  # gyms with every line in use
     with SessionLocal() as db:
-        rows = db.execute(select(Contact.id, Contact.channel).where(
+        rows = db.execute(select(Contact.id, Contact.channel, Contact.gym_id).where(
             Contact.status == "queued", or_(Contact.not_before.is_(None), Contact.not_before <= now),
         ).order_by(Contact.created_at)).all()
+        gyms = {g.id: g for g in db.scalars(select(Gym).where(Gym.id.in_({r.gym_id for r in rows})))}
+        open_now = {g.id for g in gyms.values() if policy.in_contact_hours(g, now)}
         sent = 0
-        for cid, channel in rows:
-            if channel in paused:
+        for cid, channel, gym_id in rows:
+            if channel in paused or gym_id not in open_now or (channel == "voice" and gym_id in busy):
                 continue
             if channel == "voice" and _live_calls(db, now) >= settings.max_concurrent_calls:
                 paused.add(channel)
                 continue
             if not process(db, cid, now):
                 paused.add(channel)
+            if channel == "voice" and _live_calls(db, now, gym_id=gym_id) >= gyms[gym_id].max_concurrent_calls:
+                busy.add(gym_id)
             sent += 1
             if sent >= BATCH:
                 break

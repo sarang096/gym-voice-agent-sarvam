@@ -1,11 +1,12 @@
 """Spotting "don't contact me" in English, Hindi and Hinglish, and acting on it."""
 import re
 
-from sqlalchemy import update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .models import ConsentEvent, Contact, Member, Suppression, utcnow
+from .policy import is_suppressed
 
 STOP_WORDS = {"stop", "unsubscribe", "optout", "opt out", "dnd", "band karo", "bandh karo", "mat karo", "बंद करो"}
 
@@ -47,38 +48,42 @@ def cancel_queued(db: Session, member_id: int, why: str) -> None:
                .values(status="skipped", note=why))
 
 
-def record(db: Session, phone: str, event: str, channel: str, source: str) -> None:
-    db.add(ConsentEvent(phone=phone, event=event, channel=channel, source=source, created_at=utcnow()))
+def record(db: Session, gym_id: int | None, phone: str, event: str, channel: str, source: str) -> None:
+    db.add(ConsentEvent(gym_id=gym_id, phone=phone, event=event, channel=channel, source=source, created_at=utcnow()))
 
 
-def suppress(db: Session, phone: str, source: str) -> None:
-    if db.get(Suppression, phone):
+def suppress(db: Session, gym_id: int | None, phone: str, source: str) -> None:
+    """gym_id None blocks the number for every gym."""
+    if (gym_id is None and db.scalar(
+            select(Suppression.id).where(Suppression.phone == phone, Suppression.gym_id.is_(None)))) \
+            or (gym_id is not None and is_suppressed(db, gym_id, phone)):
         return
     try:
         with db.begin_nested():  # two opt-outs can arrive together
-            db.add(Suppression(phone=phone, source=source, created_at=utcnow()))
+            db.add(Suppression(gym_id=gym_id, phone=phone, source=source, created_at=utcnow()))
     except IntegrityError:
         return
-    record(db, phone, "opted_out", "all", source)
+    record(db, gym_id, phone, "opted_out", "all", source)
 
 
 def opt_out(db: Session, member: Member, source: str) -> None:
-    suppress(db, member.phone, source)
+    suppress(db, member.gym_id, member.phone, source)
     cancel_queued(db, member.id, "opted_out")
 
 
 def opt_in(db: Session, member: Member, source: str) -> None:
     """Only ever called when the member writes START themselves."""
-    row = db.get(Suppression, member.phone)
-    if row:
-        db.delete(row)
-        record(db, member.phone, "opted_in", "all", source)
+    gone = db.execute(delete(Suppression).where(
+        Suppression.phone == member.phone,
+        or_(Suppression.gym_id == member.gym_id, Suppression.gym_id.is_(None)))).rowcount
+    if gone:
+        record(db, member.gym_id, member.phone, "opted_in", "all", source)
 
 
 def set_consent(db: Session, member: Member, channel: str, value: bool, source: str) -> None:
     if getattr(member, f"consent_{channel}") != value:
         setattr(member, f"consent_{channel}", value)
-        record(db, member.phone, "consent_given" if value else "consent_removed", channel, source)
+        record(db, member.gym_id, member.phone, "consent_given" if value else "consent_removed", channel, source)
 
 
 def hold(db: Session, member: Member, why: str) -> None:

@@ -13,20 +13,20 @@ REASONS = ("price", "no_time", "travelling", "no_results", "happy", "other")
 
 def offers_for(db: Session, contact: Contact, reason: str, now: datetime) -> list[Offer]:
     m, current = contact.member, contact.member.plan
-    plans = db.scalars(select(Plan).order_by(Plan.price)).all()
+    plans = db.scalars(select(Plan).where(Plan.gym_id == m.gym_id).order_by(Plan.price)).all()
 
     def plan(p: Plan, pct: int = 0) -> Offer:
         pct = min(pct, p.max_discount_pct)
         price = round(p.price * (100 - pct) / 100)
         extra = f" ({pct}% off)" if pct else ""
-        return Offer(kind="plan", plan_id=p.id, final_price=price,
+        return Offer(gym_id=m.gym_id, kind="plan", plan_id=p.id, final_price=price,
                      description=f"{p.name} for {p.duration_days} days at ₹{price}{extra}")
 
-    freeze = Offer(kind="freeze", description="Freeze the membership for 30 days, no charge")
-    trainer = Offer(kind="trainer_session", description="One free personal training session")
+    freeze = Offer(gym_id=m.gym_id, kind="freeze", description="Freeze the membership for 30 days, no charge")
+    trainer = Offer(gym_id=m.gym_id, kind="trainer_session", description="One free personal training session")
     cheaper = [p for p in plans if p.price < current.price]
     longer = [p for p in plans if p.duration_days > current.duration_days and not p.off_peak]
-    active = m.expiry_date >= local(now).date()  # only a running plan can be frozen
+    active = m.expiry_date >= local(now, m.gym).date()  # only a running plan can be frozen
 
     if reason == "price":
         picks = [plan(p) for p in sorted(cheaper, key=lambda p: not p.off_peak)[:1]] + [plan(current, 10)]
@@ -72,6 +72,6 @@ def mark_paid(db: Session, offer: Offer, now: datetime) -> str | None:
         return "The expiry date has changed since this offer, so check the member first"
     plan = db.get(Plan, offer.plan_id)
     m.plan_id = plan.id
-    m.expiry_date = max(m.expiry_date, local(now).date()) + timedelta(days=plan.duration_days)
+    m.expiry_date = max(m.expiry_date, local(now, m.gym).date()) + timedelta(days=plan.duration_days)
     offer.paid_at, contact.outcome = now, "renewed"
     return None

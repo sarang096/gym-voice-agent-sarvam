@@ -3,8 +3,8 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse
 
 from . import logs
 from .config import settings
@@ -36,18 +36,13 @@ app.include_router(tools)
 app.include_router(hooks)
 
 
-DASHBOARD = Path(__file__).parent / "static" / "dashboard.html"
-
-
-@app.get("/", include_in_schema=False)
-def home():
-    return RedirectResponse("/dashboard")
-
-
-@app.get("/dashboard", include_in_schema=False)
-def dashboard():
-    """The page holds no data. It asks for the admin key and sends it with each request."""
-    return FileResponse(DASHBOARD)
+@app.middleware("http")
+async def safety_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 @app.get("/health")
@@ -66,3 +61,24 @@ def ready():
     if not beat or utcnow() - beat.at > timedelta(minutes=5):
         raise HTTPException(503, "worker is not running")
     return {"ok": True, "dry_run": settings.dry_run, "outbound_enabled": settings.outbound_enabled}
+
+
+# The website (web/, built with "npm run build"). Registered last, so the API always wins.
+WEB = Path(__file__).resolve().parent.parent / "web" / "dist"
+NOT_PAGES = ("api", "tools", "webhooks", "health", "docs", "openapi.json")
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def website(path: str):
+    """Every page of the website is index.html; the browser shows the right one.
+    The page holds no data: it signs in with Supabase and then calls /api."""
+    if path.split("/", 1)[0] in NOT_PAGES:
+        raise HTTPException(404, "Not found")
+    if not (WEB / "index.html").is_file():
+        return PlainTextResponse("The website isn't built yet. Run: cd web && npm install && npm run build", 503)
+    file = (WEB / path).resolve()
+    if path and file.is_file() and file.is_relative_to(WEB):
+        # Vite puts a hash in every file name under assets/, so those never change
+        cache = "public, max-age=31536000, immutable" if path.startswith("assets/") else "public, max-age=3600"
+        return FileResponse(file, headers={"Cache-Control": cache})
+    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})

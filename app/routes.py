@@ -1,25 +1,26 @@
 import json
 import logging
 from datetime import date, datetime, timedelta
-from typing import Literal
-from zoneinfo import ZoneInfo
+from functools import lru_cache
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, available_timezones
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from pydantic import AfterValidator, BaseModel, Field, field_validator
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from . import calls, inbound, optout, policy, security
+from . import calls, gyms, inbound, optout, policy, security
 from .config import settings
 from .dispatcher import enqueue
-from .models import (Campaign, Contact, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression, locked,
-                     new_id, utcnow)
+from .models import (Campaign, Contact, Gym, GymUser, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
+                     locked, new_id, utcnow)
 from .offers import accept, mark_paid, offers_for
 
-
 log = logging.getLogger("tools")
+SAID_YES = ("accepted", "frozen", "trainer_session", "renewed")
 
 
 def get_db():
@@ -27,31 +28,80 @@ def get_db():
         yield db
 
 
-def find(db: Session, model, key):
+# ---------------------------------------------------------------- owner's app
+owner = APIRouter(prefix="/api", tags=["owner"])
+ChannelChoice = Literal["auto", "voice", "whatsapp"]
+
+
+def current_gym(user: security.User = Depends(security.owner), db: Session = Depends(get_db)) -> Gym:
+    """The gym of whoever is signed in. Every owner endpoint filters by it."""
+    link = db.get(GymUser, user.id)
+    if not link:
+        raise HTTPException(403, "no_gym")  # signed up, but hasn't created their gym yet
+    return db.get(Gym, link.gym_id)
+
+
+def find(db: Session, model, key, gym: Gym):
+    """Another gym's row looks exactly like a missing one."""
     row = db.get(model, key)
-    if not row:
+    if not row or row.gym_id != gym.id:
         raise HTTPException(404, f"{model.__name__} not found")
     return row
 
 
-# ---------------------------------------------------------------- owner's app
-owner = APIRouter(dependencies=[Depends(security.admin)], tags=["owner"])
-ChannelChoice = Literal["auto", "voice", "whatsapp"]
+@lru_cache
+def _timezones() -> frozenset[str]:
+    return frozenset(available_timezones())
+
+
+def _real_timezone(v: str) -> str:
+    if v not in _timezones():
+        raise ValueError("Unknown timezone, use a name like Asia/Kolkata")
+    return v
+
+
+Timezone = Annotated[str, AfterValidator(_real_timezone)]
+
+
+class NewGym(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    timezone: Timezone = "Asia/Kolkata"
+
+
+class GymChange(BaseModel):
+    name: str | None = Field(None, min_length=2, max_length=80)
+    timezone: Timezone | None = None
+    call_start_hour: int | None = Field(None, ge=0, le=23)
+    call_end_hour: int | None = Field(None, ge=1, le=24)
+    allowed_weekdays: list[int] | None = None
+    days_before_expiry: int | None = Field(None, ge=0, le=60)
+    days_after_expiry: int | None = Field(None, ge=0, le=60)
+    min_gap_hours: int | None = Field(None, ge=0, le=720)
+    max_attempts: int | None = Field(None, ge=1, le=10)
+    max_callbacks: int | None = Field(None, ge=0, le=10)
+    max_concurrent_calls: int | None = Field(None, ge=1)
+
+    @field_validator("allowed_weekdays")
+    @classmethod
+    def weekdays(cls, v: list[int] | None) -> list[int] | None:
+        if v is not None and not (v and all(0 <= d <= 6 for d in v)):
+            raise ValueError("Pick at least one day, from 0 (Monday) to 6 (Sunday)")
+        return v
 
 
 class NewMember(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=120)
     phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$", examples=["+919876543210"])
     plan_id: int
     expiry_date: date
-    visits_last_30_days: int = 0
-    language: str = "hinglish"
+    visits_last_30_days: int = Field(0, ge=0)
+    language: str = "english"
     consent_voice: bool = False
     consent_whatsapp: bool = False
 
 
 class MemberChange(BaseModel):
-    name: str | None = None
+    name: str | None = Field(None, min_length=1, max_length=120)
     plan_id: int | None = None
     expiry_date: date | None = None
     visits_last_30_days: int | None = Field(None, ge=0)
@@ -62,11 +112,19 @@ class MemberChange(BaseModel):
 
 
 class NewPlan(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=80)
     price: int = Field(ge=0)
     duration_days: int = Field(ge=1)
     off_peak: bool = False
     max_discount_pct: int = Field(0, ge=0, le=100)
+
+
+class PlanChange(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=80)
+    price: int | None = Field(None, ge=0)
+    duration_days: int | None = Field(None, ge=1)
+    off_peak: bool | None = None
+    max_discount_pct: int | None = Field(None, ge=0, le=100)
 
 
 class NewCampaign(BaseModel):
@@ -82,15 +140,29 @@ class SingleContact(BaseModel):
     channel: ChannelChoice = "voice"
 
 
+def gym_view(g: Gym) -> dict:
+    return {"id": g.id, "name": g.name, "timezone": g.timezone, "call_start_hour": g.call_start_hour,
+            "call_end_hour": g.call_end_hour, "allowed_weekdays": sorted(g.weekdays),
+            "days_before_expiry": g.days_before_expiry, "days_after_expiry": g.days_after_expiry,
+            "min_gap_hours": g.min_gap_hours, "max_attempts": g.max_attempts, "max_callbacks": g.max_callbacks,
+            "max_concurrent_calls": g.max_concurrent_calls, "platform_max_concurrent_calls": settings.max_concurrent_calls}
+
+
 def member_view(db: Session, m: Member) -> dict:
-    return {"id": m.id, "name": m.name, "phone": m.phone, "plan": m.plan.name, "expiry_date": m.expiry_date,
-            "status": m.status, "opted_out": policy.is_suppressed(db, m.phone), "on_hold": m.on_hold_reason,
+    return {"id": m.id, "name": m.name, "phone": m.phone, "plan_id": m.plan_id, "plan": m.plan.name,
+            "expiry_date": m.expiry_date, "visits_last_30_days": m.visits_last_30_days, "language": m.language,
+            "status": m.status, "consent_voice": m.consent_voice, "consent_whatsapp": m.consent_whatsapp,
+            "opted_out": policy.is_suppressed(db, m.gym_id, m.phone), "on_hold": m.on_hold_reason,
             "settled": m.closed_reason if m.closed_for_expiry == m.expiry_date else None}
 
 
 def contact_view(c: Contact) -> dict:
-    return {k: getattr(c, k) for k in ("id", "member_id", "channel", "purpose", "status", "note", "sent_at",
-                                       "not_before", "reason", "outcome", "transcript")}
+    return {k: getattr(c, k) for k in ("id", "member_id", "channel", "purpose", "status", "note", "created_at",
+                                       "sent_at", "not_before", "reason", "outcome", "transcript")}
+
+
+def plan_view(p: Plan) -> dict:
+    return {k: getattr(p, k) for k in ("id", "name", "price", "duration_days", "off_peak", "max_discount_pct")}
 
 
 def pick_channel(db: Session, m: Member, choice: str, now: datetime) -> tuple[str, policy.Decision]:
@@ -99,32 +171,98 @@ def pick_channel(db: Session, m: Member, choice: str, now: datetime) -> tuple[st
     return next((r for r in results if r[1].allowed or r[1].wait), results[0])
 
 
+# --- signing in and setting up a gym
+@owner.get("/config")
+def public_config():
+    """What the website needs before anyone signs in. Both values are public by design."""
+    return {"supabase_url": settings.supabase_url, "supabase_anon_key": settings.supabase_anon_key}
+
+
+@owner.get("/me")
+def me(user: security.User = Depends(security.owner), db: Session = Depends(get_db)):
+    link = db.get(GymUser, user.id)
+    return {"user": {"id": user.id, "email": user.email},
+            "gym": gym_view(db.get(Gym, link.gym_id)) if link else None, "role": link.role if link else None,
+            "dry_run": settings.dry_run}  # the website shows a "practice mode" banner
+
+
+@owner.post("/gym", status_code=201)
+def create_gym(body: NewGym, user: security.User = Depends(security.owner), db: Session = Depends(get_db)):
+    """Right after sign-up: the new owner names their gym. It starts with a set of plans."""
+    if db.get(GymUser, user.id):
+        raise HTTPException(409, "You already have a gym")
+    gym = gyms.create_gym(db, user.id, user.email, body.name, timezone=body.timezone)
+    db.commit()
+    return gym_view(gym)
+
+
+@owner.get("/gym")
+def get_gym(gym: Gym = Depends(current_gym)):
+    return gym_view(gym)
+
+
+@owner.patch("/gym")
+def change_gym(body: GymChange, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    changes = body.model_dump(exclude_none=True)
+    if "allowed_weekdays" in changes:
+        changes["allowed_weekdays"] = ",".join(str(d) for d in sorted(set(changes["allowed_weekdays"])))
+    start, end = changes.get("call_start_hour", gym.call_start_hour), changes.get("call_end_hour", gym.call_end_hour)
+    if start >= end:
+        raise HTTPException(422, "Calls must start before they end")
+    if changes.get("max_concurrent_calls", 0) > settings.max_concurrent_calls:
+        raise HTTPException(422, f"At most {settings.max_concurrent_calls} calls at once")
+    for field, value in changes.items():
+        setattr(gym, field, value)
+    db.commit()
+    return gym_view(gym)
+
+
+@owner.post("/gym/sample-members", status_code=201)
+def sample_members(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    """Fills an empty gym with made-up members, to try the dashboard out."""
+    if db.scalar(select(Member.id).where(Member.gym_id == gym.id).limit(1)):
+        raise HTTPException(409, "Sample members can only be added to an empty gym")
+    added = gyms.add_sample_members(db, gym)
+    db.commit()
+    return {"added": added}
+
+
+# --- members
 @owner.post("/members", status_code=201)
-def add_member(body: NewMember, db: Session = Depends(get_db)):
-    find(db, Plan, body.plan_id)
-    if db.scalar(select(Member).where(Member.phone == body.phone)):
+def add_member(body: NewMember, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    find(db, Plan, body.plan_id, gym)
+    if db.scalar(select(Member).where(Member.gym_id == gym.id, Member.phone == body.phone)):
         raise HTTPException(409, "A member with this phone already exists")
-    m = Member(**body.model_dump())
+    m = Member(gym_id=gym.id, **body.model_dump())
     db.add(m)
     for ch in policy.CHANNELS:
         if getattr(m, f"consent_{ch}"):
-            optout.record(db, m.phone, "consent_given", ch, "owner")
+            optout.record(db, gym.id, m.phone, "consent_given", ch, "owner")
     db.commit()
     return member_view(db, m)
 
 
 @owner.get("/members")
-def list_members(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0), db: Session = Depends(get_db)):
-    q = select(Member).order_by(Member.expiry_date, Member.id).limit(limit).offset(offset)
-    return [member_view(db, m) for m in db.scalars(q)]
+def list_members(q: str = "", limit: int = Query(200, ge=1, le=500), offset: int = Query(0, ge=0),
+                 gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    query = select(Member).where(Member.gym_id == gym.id)
+    if q.strip():
+        query = query.where(or_(Member.name.ilike(f"%{q.strip()}%"), Member.phone.contains(q.strip())))
+    rows = db.scalars(query.order_by(Member.expiry_date, Member.id).limit(limit).offset(offset))
+    return [member_view(db, m) for m in rows]
+
+
+@owner.get("/members/{member_id}")
+def get_member(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    return member_view(db, find(db, Member, member_id, gym))
 
 
 @owner.patch("/members/{member_id}")
-def change_member(member_id: int, body: MemberChange, db: Session = Depends(get_db)):
+def change_member(member_id: int, body: MemberChange, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     """Use this when someone renews at the desk: a new expiry_date stops the reminders."""
-    m, changes = find(db, Member, member_id), body.model_dump(exclude_none=True)
+    m, changes = find(db, Member, member_id, gym), body.model_dump(exclude_none=True)
     if "plan_id" in changes:
-        find(db, Plan, changes["plan_id"])
+        find(db, Plan, changes["plan_id"], gym)
     for field, value in changes.items():
         if field.startswith("consent_"):
             optout.set_consent(db, m, field.removeprefix("consent_"), value, "owner")
@@ -137,23 +275,72 @@ def change_member(member_id: int, body: MemberChange, db: Session = Depends(get_
     return member_view(db, m)
 
 
+@owner.get("/members/{member_id}/can-contact")
+def can_contact(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    m, now = find(db, Member, member_id, gym), utcnow()
+    return {ch: policy.check(db, m, ch, "renewal", now) for ch in policy.CHANNELS}
+
+
+@owner.get("/members/{member_id}/history")
+def history(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    find(db, Member, member_id, gym)
+    return [contact_view(c) for c in db.scalars(
+        select(Contact).where(Contact.member_id == member_id).order_by(Contact.created_at.desc()).limit(100))]
+
+
+@owner.post("/members/{member_id}/opt-out")
+def owner_opt_out(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    m = find(db, Member, member_id, gym)
+    optout.opt_out(db, m, "owner")
+    db.commit()
+    return member_view(db, m)
+
+
+@owner.post("/members/{member_id}/left")
+def member_left(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    m = find(db, Member, member_id, gym)
+    m.status = "left"
+    optout.cancel_queued(db, m.id, "member_left")
+    db.commit()
+    return member_view(db, m)
+
+
+@owner.post("/members/{member_id}/release-hold")
+def release_hold(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    m = find(db, Member, member_id, gym)
+    m.on_hold_reason = None
+    db.commit()
+    return member_view(db, m)
+
+
+# --- plans and payments
 @owner.get("/plans")
-def list_plans(db: Session = Depends(get_db)):
-    return db.scalars(select(Plan).order_by(Plan.price)).all()
+def list_plans(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    return [plan_view(p) for p in db.scalars(select(Plan).where(Plan.gym_id == gym.id).order_by(Plan.price))]
 
 
 @owner.post("/plans", status_code=201)
-def add_plan(body: NewPlan, db: Session = Depends(get_db)):
-    p = Plan(**body.model_dump())
+def add_plan(body: NewPlan, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    p = Plan(gym_id=gym.id, **body.model_dump())
     db.add(p)
     db.commit()
-    return p
+    return plan_view(p)
+
+
+@owner.patch("/plans/{plan_id}")
+def change_plan(plan_id: int, body: PlanChange, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    """New prices apply to offers made from now on; offers already made keep their price."""
+    p = find(db, Plan, plan_id, gym)
+    for field, value in body.model_dump(exclude_none=True).items():
+        setattr(p, field, value)
+    db.commit()
+    return plan_view(p)
 
 
 @owner.post("/offers/{offer_id}/mark-paid")
-def offer_paid(offer_id: str, db: Session = Depends(get_db)):
+def offer_paid(offer_id: str, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     """The plan only starts once the gym has the money."""
-    offer = db.scalar(select(Offer).where(Offer.id == offer_id).with_for_update())
+    offer = db.scalar(select(Offer).where(Offer.id == offer_id, Offer.gym_id == gym.id).with_for_update())
     if not offer:
         raise HTTPException(404, "Offer not found")
     if problem := mark_paid(db, offer, utcnow()):
@@ -164,52 +351,18 @@ def offer_paid(offer_id: str, db: Session = Depends(get_db)):
     return member_view(db, m)
 
 
-@owner.get("/members/{member_id}/can-contact")
-def can_contact(member_id: int, db: Session = Depends(get_db)):
-    m, now = find(db, Member, member_id), utcnow()
-    return {ch: policy.check(db, m, ch, "renewal", now) for ch in policy.CHANNELS}
-
-
-@owner.get("/members/{member_id}/history")
-def history(member_id: int, db: Session = Depends(get_db)):
-    return [contact_view(c) for c in db.scalars(
-        select(Contact).where(Contact.member_id == member_id).order_by(Contact.created_at.desc()).limit(100))]
-
-
-@owner.post("/members/{member_id}/opt-out")
-def owner_opt_out(member_id: int, db: Session = Depends(get_db)):
-    m = find(db, Member, member_id)
-    optout.opt_out(db, m, "owner")
-    db.commit()
-    return member_view(db, m)
-
-
-@owner.post("/members/{member_id}/left")
-def member_left(member_id: int, db: Session = Depends(get_db)):
-    m = find(db, Member, member_id)
-    m.status = "left"
-    optout.cancel_queued(db, m.id, "member_left")
-    db.commit()
-    return member_view(db, m)
-
-
-@owner.post("/members/{member_id}/release-hold")
-def release_hold(member_id: int, db: Session = Depends(get_db)):
-    m = find(db, Member, member_id)
-    m.on_hold_reason = None
-    db.commit()
-    return member_view(db, m)
-
-
+# --- campaigns and calls
 @owner.post("/campaigns")
-def create_campaign(body: NewCampaign, db: Session = Depends(get_db)):
+def create_campaign(body: NewCampaign, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     now = utcnow()
-    today = policy.local(now).date()
-    start = today if body.segment == "expiring" else today - timedelta(days=settings.days_after_expiry)
-    end = today - timedelta(days=1) if body.segment == "expired" else today + timedelta(days=settings.days_before_expiry)
-    members = db.scalars(select(Member).where(Member.expiry_date.between(start, end)).order_by(Member.expiry_date)).all()
+    today = policy.local(now, gym).date()
+    start = today if body.segment == "expiring" else today - timedelta(days=gym.days_after_expiry)
+    end = today - timedelta(days=1) if body.segment == "expired" else today + timedelta(days=gym.days_before_expiry)
+    members = db.scalars(select(Member).where(Member.gym_id == gym.id, Member.expiry_date.between(start, end))
+                         .order_by(Member.expiry_date)).all()
 
-    campaign = Campaign(id=new_id(), name=body.name, channel=body.channel, ends_at=now + timedelta(days=body.runs_for_days))
+    campaign = Campaign(id=new_id(), gym_id=gym.id, name=body.name, channel=body.channel,
+                        ends_at=now + timedelta(days=body.runs_for_days))
     if not body.preview:
         db.add(campaign)
         db.flush()
@@ -227,18 +380,34 @@ def create_campaign(body: NewCampaign, db: Session = Depends(get_db)):
             "contacting": contacting, "blocked": blocked}
 
 
+@owner.get("/campaigns")
+def list_campaigns(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    out = []
+    for c in db.scalars(select(Campaign).where(Campaign.gym_id == gym.id).order_by(Campaign.created_at.desc()).limit(50)):
+        rows = db.execute(select(Contact.status, Contact.outcome).where(Contact.campaign_id == c.id)).all()
+        out.append({"id": c.id, "name": c.name, "channel": c.channel, "created_at": c.created_at,
+                    "ends_at": c.ends_at, "total": len(rows),
+                    "queued": sum(r.status == "queued" for r in rows),
+                    "completed": sum(r.status == "completed" for r in rows),
+                    "said_yes": sum(r.outcome in SAID_YES for r in rows)})
+    return out
+
+
 @owner.get("/campaigns/{campaign_id}")
-def campaign_status(campaign_id: str, db: Session = Depends(get_db)):
-    c = find(db, Campaign, campaign_id)
-    rows = db.scalars(select(Contact).where(Contact.campaign_id == c.id)).all()
+def campaign_status(campaign_id: str, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    c = find(db, Campaign, campaign_id, gym)
+    pairs = db.execute(select(Contact, Member.name).join(Member, Member.id == Contact.member_id)
+                       .where(Contact.campaign_id == c.id).order_by(Contact.created_at)).all()
+    rows = [r for r, _ in pairs]
     count = lambda field: {v: sum(getattr(r, field) == v for r in rows) for v in {getattr(r, field) for r in rows} if v}
-    return {"name": c.name, "ends_at": c.ends_at, "status": count("status"), "outcomes": count("outcome"),
-            "contacts": [contact_view(r) for r in rows]}
+    return {"name": c.name, "channel": c.channel, "created_at": c.created_at, "ends_at": c.ends_at,
+            "status": count("status"), "outcomes": count("outcome"),
+            "contacts": [{**contact_view(r), "member_name": name} for r, name in pairs]}
 
 
 @owner.post("/campaigns/{campaign_id}/stop")
-def stop_campaign(campaign_id: str, db: Session = Depends(get_db)):
-    find(db, Campaign, campaign_id)
+def stop_campaign(campaign_id: str, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    find(db, Campaign, campaign_id, gym)
     n = db.execute(update(Contact).where(Contact.campaign_id == campaign_id, Contact.status == "queued")
                    .values(status="skipped", note="campaign_stopped")).rowcount
     db.commit()
@@ -246,9 +415,9 @@ def stop_campaign(campaign_id: str, db: Session = Depends(get_db)):
 
 
 @owner.post("/contacts", status_code=202)
-def contact_one(body: SingleContact, db: Session = Depends(get_db)):
+def contact_one(body: SingleContact, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     """One member, same rules as a campaign. Use this for demos."""
-    m, now = find(db, Member, body.member_id), utcnow()
+    m, now = find(db, Member, body.member_id, gym), utcnow()
     ch, d = pick_channel(db, m, body.channel, now)
     if not d.allowed:
         raise HTTPException(409, {"blocked": d.code})
@@ -257,47 +426,48 @@ def contact_one(body: SingleContact, db: Session = Depends(get_db)):
     return contact_view(c)
 
 
+@owner.get("/calls")
+def recent_calls(limit: int = Query(50, ge=1, le=200), gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    """Latest calls and messages across the gym, newest first."""
+    rows = db.execute(select(Contact, Member.name).join(Member, Member.id == Contact.member_id)
+                      .where(Contact.gym_id == gym.id).order_by(Contact.created_at.desc()).limit(limit)).all()
+    return [{**contact_view(c), "member_name": name} for c, name in rows]
+
+
+# --- the home screen
 @owner.get("/stats")
-def stats(db: Session = Depends(get_db)):
-    """Numbers for the dashboard's home screen."""
-    rows = db.execute(select(Contact.channel, Contact.status, Contact.outcome)).all()
+def stats(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    rows = db.execute(select(Contact.channel, Contact.status, Contact.outcome).where(Contact.gym_id == gym.id)).all()
     reached = [r for r in rows if r.status not in policy.NOT_COUNTED]
     return {
-        "members": db.scalar(select(func.count(Member.id))),
+        "members": db.scalar(select(func.count(Member.id)).where(Member.gym_id == gym.id)),
         "queued": sum(r.status == "queued" for r in rows),
         "calls_made": sum(r.channel == "voice" for r in reached),
         "calls_answered": sum(r.channel == "voice" and r.status == "completed" for r in rows),
         "messages_sent": sum(r.channel == "whatsapp" for r in reached),
-        "said_yes": sum(r.outcome in ("accepted", "frozen", "trainer_session", "renewed") for r in rows),
+        "said_yes": sum(r.outcome in SAID_YES for r in rows),
         "renewed": sum(r.outcome == "renewed" for r in rows),
         "awaiting_payment": db.scalar(select(func.count(Offer.id)).where(
-            Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))),
-        "on_hold": db.scalar(select(func.count(Member.id)).where(Member.on_hold_reason.is_not(None))),
-        "opted_out": db.scalar(select(func.count(Suppression.phone))),
+            Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))),
+        "on_hold": db.scalar(select(func.count(Member.id)).where(
+            Member.gym_id == gym.id, Member.on_hold_reason.is_not(None))),
+        "opted_out": db.scalar(select(func.count(Suppression.id)).where(Suppression.gym_id == gym.id)),
     }
 
 
-@owner.get("/campaigns")
-def list_campaigns(db: Session = Depends(get_db)):
-    out = []
-    for c in db.scalars(select(Campaign).order_by(Campaign.created_at.desc()).limit(50)):
-        rows = db.execute(select(Contact.status, Contact.outcome).where(Contact.campaign_id == c.id)).all()
-        out.append({"id": c.id, "name": c.name, "channel": c.channel, "created_at": c.created_at,
-                    "ends_at": c.ends_at, "total": len(rows),
-                    "queued": sum(r.status == "queued" for r in rows),
-                    "completed": sum(r.status == "completed" for r in rows),
-                    "said_yes": sum(r.outcome in ("accepted", "frozen", "trainer_session", "renewed") for r in rows)})
-    return out
-
-
 @owner.get("/needs-attention")
-def needs_attention(db: Session = Depends(get_db)):
-    held = db.scalars(select(Member).where(Member.on_hold_reason.is_not(None))).all()
-    recent = db.scalars(select(InboundMessage).order_by(InboundMessage.id.desc()).limit(50)).all()
-    unpaid = db.scalars(select(Offer).where(Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))).all()
+def needs_attention(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    held = db.scalars(select(Member).where(Member.gym_id == gym.id, Member.on_hold_reason.is_not(None))).all()
+    recent = db.scalars(select(InboundMessage).where(InboundMessage.gym_id == gym.id)
+                        .order_by(InboundMessage.id.desc()).limit(50)).all()
+    unpaid = db.execute(select(Offer, Member.name).join(Member, Member.id == Offer.member_id).where(
+        Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))).all()
     return {"on_hold": [member_view(db, m) for m in held],
-            "awaiting_payment": [{"offer_id": o.id, "member_id": o.member_id, "offer": o.description, "amount": o.final_price} for o in unpaid],
-            "recent_messages": [{"channel": i.channel, "member_id": i.member_id, "text": i.text, "at": i.created_at} for i in recent]}
+            "awaiting_payment": [{"offer_id": o.id, "member_id": o.member_id, "member_name": name,
+                                  "offer": o.description, "amount": o.final_price, "accepted_at": o.accepted_at}
+                                 for o, name in unpaid],
+            "recent_messages": [{"channel": i.channel, "member_id": i.member_id, "text": i.text, "at": i.created_at}
+                                for i in recent]}
 
 
 # ------------------------------------------------ functions Bolna calls mid-call
@@ -334,7 +504,7 @@ def current_call(db: Session, contact_id: str) -> Contact:
 @tools.post("/get-eligible-offers")
 def get_eligible_offers(body: OffersIn, db: Session = Depends(get_db)):
     c = current_call(db, body.contact_id)
-    if policy.is_suppressed(db, c.member.phone):
+    if policy.is_suppressed(db, c.gym_id, c.member.phone):
         return {"offers": [], "say": "They opted out. Do not offer anything. Say goodbye."}
     c.reason = body.reason
     offers = offers_for(db, c, body.reason, utcnow())
@@ -378,14 +548,15 @@ def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
         optout.hold(db, m, f"Wants the manager to call: {body.reason or 'see transcript'}")
         say = "Say the manager will call them back, thank them, then end the call."
     elif body.outcome == "callback":
-        today = policy.local(utcnow()).date()
+        gym = m.gym
+        today = policy.local(utcnow(), gym).date()
         try:
             day = date.fromisoformat(body.callback_date or "")
         except ValueError:
             return {"ok": False, "say": "Ask which day suits them, then send callback_date as YYYY-MM-DD."}
         if not today < day <= today + timedelta(days=30):
             return {"ok": False, "say": "Ask for a day from tomorrow up to 30 days ahead."}
-        local_start = datetime(day.year, day.month, day.day, settings.call_start_hour, tzinfo=ZoneInfo(settings.timezone))
+        local_start = datetime(day.year, day.month, day.day, gym.call_start_hour, tzinfo=ZoneInfo(gym.timezone))
         when = local_start.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
         if inbound.request_callback(db, m, when) != "ok":
             return {"ok": False, "say": "We can't schedule another call. Tell them they can message or visit the gym."}
@@ -399,6 +570,7 @@ def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
 
 # ------------------------------------------------------------------- webhooks
 hooks = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
 
 @hooks.post("/bolna", dependencies=[Depends(security.bolna)])
 def bolna_webhook(p: dict, db: Session = Depends(get_db)):
@@ -426,8 +598,7 @@ async def whatsapp_webhook(request: Request, x_hub_signature_256: str | None = H
                         or f"[{msg.get('type')}]"
                     phone = "+" + msg["from"]
                     with SessionLocal() as db:
-                        m = db.scalar(select(Member).where(Member.phone == phone))
-                        inbound.handle(db, "whatsapp", msg["id"], m, text, phone)
+                        inbound.handle(db, "whatsapp", msg["id"], inbound.find_member(db, phone, "whatsapp"), text, phone)
 
     await run_in_threadpool(work)
     return {"ok": True}

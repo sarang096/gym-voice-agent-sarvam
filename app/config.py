@@ -2,28 +2,26 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    """Platform-wide settings. Anything a gym can choose for itself (name, calling hours,
+    limits) lives on its row in the gyms table instead."""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     environment: str = "development"  # development | production
     dry_run: bool = True
-    outbound_enabled: bool = True
+    outbound_enabled: bool = True  # kill switch for every gym at once
     database_url: str = "sqlite:///./gym.db"
-    timezone: str = "Asia/Kolkata"
-    gym_name: str = "FitZone Gym"
 
-    admin_key: str = ""
+    # Supabase Auth: gym owners sign in there, and this backend checks their token
+    supabase_url: str = ""  # https://<project-ref>.supabase.co
+    supabase_anon_key: str = ""  # public: the website needs it to show the login form
+    supabase_jwt_secret: str = ""  # only for projects still on the legacy shared secret
+
     tool_secret: str = ""
     bolna_webhook_secret: str = ""
 
-    call_start_hour: int = 10
-    call_end_hour: int = 19
-    allowed_weekdays: str = "0,1,2,3,4,5"  # Monday = 0
-    days_before_expiry: int = 7
-    days_after_expiry: int = 7
-    min_gap_hours: int = 48
-    max_attempts: int = 3
-    max_callbacks: int = 2
-    max_concurrent_calls: int = 3
+    # All gyms share one Bolna account, so this caps calls at once across every gym.
+    # Each gym also has its own, lower limit.
+    max_concurrent_calls: int = 10
     run_worker_in_api: bool = True  # production runs app.worker separately
     retention_days: int = 90  # transcripts and message text are wiped after this
     worker_interval_seconds: int = 5
@@ -40,19 +38,16 @@ class Settings(BaseSettings):
     whatsapp_template_lang: str = "en"
     whatsapp_api_version: str = "v23.0"
 
-    @property
-    def weekdays(self) -> set[int]:
-        return {int(d) for d in self.allowed_weekdays.split(",") if d.strip()}
-
-
     def problems(self) -> list[str]:
         """What must be fixed before production starts."""
         out = []
-        for name in ("admin_key", "tool_secret", "bolna_webhook_secret"):
+        for name in ("tool_secret", "bolna_webhook_secret"):
             if len(getattr(self, name)) < 24:
                 out.append(f"{name.upper()} must be at least 24 characters")
-        if len({self.admin_key, self.tool_secret, self.bolna_webhook_secret}) < 3:
-            out.append("ADMIN_KEY, TOOL_SECRET and BOLNA_WEBHOOK_SECRET must all be different")
+        if self.tool_secret == self.bolna_webhook_secret:
+            out.append("TOOL_SECRET and BOLNA_WEBHOOK_SECRET must be different")
+        if not (self.supabase_url and self.supabase_anon_key):
+            out.append("SUPABASE_URL and SUPABASE_ANON_KEY are needed for gym owners to sign in")
         if self.database_url.startswith("sqlite"):
             out.append("DATABASE_URL must be Postgres")
         if self.run_worker_in_api:

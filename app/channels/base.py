@@ -31,7 +31,6 @@ def raise_for_rejection(response) -> None:
 
 
 def outreach_text(member: Member) -> str:
-    from ..config import settings
-    return (f"Hi {member.name}, this is {settings.gym_name}'s assistant (automated). Your {member.plan.name} plan "
+    return (f"Hi {member.name}, this is {member.gym.name}'s assistant (automated). Your {member.plan.name} plan "
             f"has its renewal date on {member.expiry_date:%d %b %Y}.\n\n"
             "Reply OFFERS to see your options, CALL ME for a call, or STOP and we won't contact you again.")

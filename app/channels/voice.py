@@ -21,14 +21,14 @@ class BolnaVoice:
             "retry_config": {"enabled": False},
             "user_data": {  # every key becomes a {variable} in the agent prompt
                 "contact_id": contact.id,
-                "gym_name": settings.gym_name,
+                "gym_name": member.gym.name,
                 "member_name": member.name,
                 "plan_name": member.plan.name,
                 "expiry_date": f"{member.expiry_date:%d %B %Y}",
                 "visits_last_30_days": str(member.visits_last_30_days),
                 "language": member.language,
                 "call_purpose": contact.purpose,
-                "today": f"{datetime.now(ZoneInfo(settings.timezone)):%A %Y-%m-%d}",
+                "today": f"{datetime.now(ZoneInfo(member.gym.timezone)):%A %Y-%m-%d}",
             },
         }
         if settings.bolna_from_number:
