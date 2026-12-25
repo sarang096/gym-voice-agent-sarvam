@@ -110,7 +110,14 @@ Something like "don't call me now, call tomorrow" in a message pauses the member
 2. Add the three functions in `agent/functions.json`, with your backend's URL and `TOOL_SECRET`.
 3. Set the webhook to `https://YOUR-BACKEND/webhooks/bolna` with a custom header
    `X-Webhook-Secret: <BOLNA_WEBHOOK_SECRET>`.
-4. Fill the `BOLNA_` values in `.env`. Leave Bolna's own auto-retry off, because it would skip these rules.
+4. Set the model's temperature to 0.3, because a higher one makes it invent offers. Set the total call timeout to
+   300 seconds. Turn on "Hangup using a prompt", paste in `agent/hangup_prompt.md`, and allow interruption of the
+   final message. Without a hang-up prompt the agent can't end a call itself.
+5. Fill the `BOLNA_` values in `.env`. Leave Bolna's own auto-retry off, because it would skip these rules.
+
+The agent is told to offer the plans your rules pick, and to read out the other plans at full price only when asked.
+A plan marked off-peak is always described as "off-peak hours only". Put the hours in the plan's name, for example
+"Off-peak Monthly (11 AM to 4 PM)", so the agent can say them.
 
 Your backend needs a public HTTPS URL. While developing, use a tunnel such as ngrok.
 `python scripts/check_bolna_tools.py` checks the agent's function settings without placing a call.

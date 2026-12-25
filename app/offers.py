@@ -11,6 +11,13 @@ from .policy import local
 REASONS = ("price", "no_time", "travelling", "no_results", "happy", "other")
 
 
+def describe(p: Plan, price: int | None = None, pct: int = 0) -> str:
+    """A plan in words, the same on calls, on WhatsApp and on the dashboard. An off-peak plan always
+    says so, or a member could agree to it without knowing the limit."""
+    return (f"{p.name} for {p.duration_days} days at ₹{p.price if price is None else price}"
+            + (f" ({pct}% off)" if pct else "") + (", off-peak hours only" if p.off_peak else ""))
+
+
 def offers_for(db: Session, contact: Contact, reason: str, now: datetime) -> list[Offer]:
     m, current = contact.member, contact.member.plan
     plans = db.scalars(select(Plan).where(Plan.gym_id == m.gym_id).order_by(Plan.price)).all()
@@ -18,9 +25,7 @@ def offers_for(db: Session, contact: Contact, reason: str, now: datetime) -> lis
     def plan(p: Plan, pct: int = 0) -> Offer:
         pct = min(pct, p.max_discount_pct)
         price = round(p.price * (100 - pct) / 100)
-        extra = f" ({pct}% off)" if pct else ""
-        return Offer(gym_id=m.gym_id, kind="plan", plan_id=p.id, final_price=price,
-                     description=f"{p.name} for {p.duration_days} days at ₹{price}{extra}")
+        return Offer(gym_id=m.gym_id, kind="plan", plan_id=p.id, final_price=price, description=describe(p, price, pct))
 
     freeze = Offer(gym_id=m.gym_id, kind="freeze", description="Freeze the membership for 30 days, no charge")
     trainer = Offer(gym_id=m.gym_id, kind="trainer_session", description="One free personal training session")
@@ -44,6 +49,31 @@ def offers_for(db: Session, contact: Contact, reason: str, now: datetime) -> lis
         db.add(o)
     db.flush()
     return picks
+
+
+def other_plans(db: Session, gym_id: int, picks: list[Offer]) -> list[Plan]:
+    """The rest of the price list, at full price, for a member who asks what else there is.
+    Nothing is saved for these until the member says yes to one: see offer_for_plan()."""
+    offered = {o.plan_id for o in picks}
+    plans = db.scalars(select(Plan).where(Plan.gym_id == gym_id).order_by(Plan.price)).all()
+    return [p for p in plans if p.id not in offered]
+
+
+def offer_for_plan(db: Session, contact: Contact, offer_id: str, now: datetime) -> Offer | None:
+    """Turns "plan-7" from the price list into a full-price offer, if plan 7 belongs to this gym."""
+    number = offer_id.removeprefix("plan-")
+    if number == offer_id or not (number.isascii() and number.isdigit() and len(number) < 10):
+        return None
+    p = db.scalar(select(Plan).where(Plan.id == int(number), Plan.gym_id == contact.gym_id))
+    if not p:
+        return None
+    o = db.scalar(select(Offer).where(Offer.contact_id == contact.id, Offer.plan_id == p.id, Offer.final_price == p.price))
+    if not o:
+        o = Offer(gym_id=contact.gym_id, contact_id=contact.id, member_id=contact.member_id, kind="plan", plan_id=p.id,
+                  final_price=p.price, description=describe(p), expires_at=now + timedelta(days=2))
+        db.add(o)
+        db.flush()
+    return o
 
 
 def accept(db: Session, offer: Offer, now: datetime) -> str:

@@ -11,7 +11,7 @@
       },
       "offer_id": {
         "type": "string",
-        "description": "The offer_id returned by get_eligible_offers"
+        "description": "The offer_id of the plan they chose, copied exactly from the answer of get_eligible_offers. Never make one up."
       }
     },
     "required": [

@@ -1,7 +1,7 @@
 [
   {
     "name": "get_eligible_offers",
-    "description": "Call this once you know why the member has not renewed. Returns the only offers you may mention.",
+    "description": "Call this once you know why the member has not renewed, or as soon as they ask about plans or prices. Returns the offers to make, and other_plans for when they ask what else there is. These are the only plans and prices you may mention.",
     "pre_call_message": "One moment, let me check.",
     "parameters": {
       "type": "object",
@@ -20,7 +20,7 @@
             "happy",
             "other"
           ],
-          "description": "Why they have not renewed"
+          "description": "Why they have not renewed. Use happy if they simply want to renew, and other if nothing else fits."
         }
       },
       "required": [
@@ -56,7 +56,7 @@
         },
         "offer_id": {
           "type": "string",
-          "description": "The offer_id returned by get_eligible_offers"
+          "description": "The offer_id of the plan they chose, copied exactly from the answer of get_eligible_offers. Never make one up."
         }
       },
       "required": [

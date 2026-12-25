@@ -17,7 +17,7 @@ from .config import settings
 from .dispatcher import enqueue
 from .models import (Campaign, Contact, Gym, GymUser, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
                      locked, new_id, utcnow)
-from .offers import accept, mark_paid, offers_for
+from .offers import accept, describe, mark_paid, offer_for_plan, offers_for, other_plans
 
 log = logging.getLogger("tools")
 SAID_YES = ("accepted", "frozen", "trainer_session", "renewed")
@@ -508,15 +508,20 @@ def get_eligible_offers(body: OffersIn, db: Session = Depends(get_db)):
         return {"offers": [], "say": "They opted out. Do not offer anything. Say goodbye."}
     c.reason = body.reason
     offers = offers_for(db, c, body.reason, utcnow())
+    others = [{"offer_id": f"plan-{p.id}", "description": describe(p)} for p in other_plans(db, c.gym_id, offers)]
     db.commit()
     return {"offers": [{"offer_id": o.id, "description": o.description} for o in offers],
-            "say": "Offer the first one. Mention the second only if they refuse the first."}
+            "other_plans": others,
+            "say": "Offer the first one. Mention the second only if they refuse the first. Use other_plans only if they "
+                   "ask about another plan or what else there is. Those are full price, with no discount. If a plan is "
+                   "off-peak hours only, say so before they agree."}
 
 
 @tools.post("/accept-offer")
 def accept_offer(body: AcceptIn, db: Session = Depends(get_db)):
     c, now = current_call(db, body.contact_id), utcnow()
-    offer = db.scalar(select(Offer).where(Offer.id == body.offer_id, Offer.contact_id == c.id).with_for_update())
+    offer = db.scalar(select(Offer).where(Offer.id == body.offer_id, Offer.contact_id == c.id).with_for_update()) \
+        or offer_for_plan(db, c, body.offer_id, now)
     if not offer or offer.expires_at < now:
         return {"ok": False, "say": "That offer isn't valid. Fetch the offers again."}
     if offer.accepted_at:

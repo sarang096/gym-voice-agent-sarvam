@@ -435,6 +435,35 @@ def test_offer_rules_and_acceptance(ch):
     assert expiry() == NOON.date() + timedelta(days=33) and why() == "not_due_yet"
 
 
+def test_off_peak_limit_is_always_stated(ch):
+    add()
+    cid = start_call()
+    offers = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"]
+    assert offers[0]["description"] == "Off-peak for 30 days at ₹999, off-peak hours only"
+    assert "off-peak" not in offers[1]["description"].lower()  # Monthly has no such limit
+    assert "off-peak hours only" in tool("accept-offer", contact_id=cid, offer_id=offers[0]["offer_id"]).json()["say"]
+    whatsapp("OFFERS")
+    assert "- Off-peak for 30 days at ₹999, off-peak hours only\n- Monthly for 30 days at ₹1800\n" in ch.replies[-1]
+
+
+def test_member_can_ask_for_any_other_plan(ch):
+    add()
+    other_gym = second_gym()
+    cid = start_call()
+    got = tool("get-eligible-offers", contact_id=cid, reason="price").json()
+    assert [o["description"] for o in got["other_plans"]] == ["Annual for 365 days at ₹14000"]
+    with SessionLocal() as db:
+        foreign = db.scalar(select(Plan.id).where(Plan.gym_id == other_gym))
+    for bad in (f"plan-{foreign}", "plan-", "plan-x", "plan-99999", "15_percent_two_months"):
+        assert tool("accept-offer", contact_id=cid, offer_id=bad).json()["ok"] is False
+    yearly = got["other_plans"][0]["offer_id"]
+    assert "₹14000" in tool("accept-offer", contact_id=cid, offer_id=yearly).json()["say"]
+    assert tool("accept-offer", contact_id=cid, offer_id=yearly).json()["say"].startswith("This was already")
+    assert tool("accept-offer", contact_id=cid, offer_id=got["offers"][0]["offer_id"]).json()["ok"] is False
+    waiting = client.get("/api/needs-attention", headers=OWNER).json()["awaiting_payment"]
+    assert len(waiting) == 1
+
+
 def test_offer_from_another_call_is_refused(ch):
     add(), add(n=2)
     a = start_call(1)
@@ -448,7 +477,7 @@ def test_offers_come_from_the_members_own_gym(ch):
     campaign(who=OTHER)
     dispatcher.tick(Clock.now)
     offers = tool("get-eligible-offers", contact_id=contacts()[0].id, reason="price").json()["offers"]
-    assert [o["description"] for o in offers] == ["Off-peak Monthly for 30 days at ₹1080 (10% off)"]
+    assert [o["description"] for o in offers] == ["Off-peak Monthly for 30 days at ₹1080 (10% off), off-peak hours only"]
 
 
 # --- the WhatsApp message after a call ---
