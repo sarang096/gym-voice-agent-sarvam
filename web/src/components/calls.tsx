@@ -69,7 +69,8 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
   const { me } = useAuth();
   const [open, setOpen] = useState(false);
   const live = isLive(c);
-  const detail = [c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
+  const followUp = c.purpose === "follow_up";
+  const detail = [showMember && followUp && "Follow-up after a call", c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
   const Icon = c.channel === "voice" ? Phone : MessageCircle;
 
   return (
@@ -84,7 +85,7 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
               {c.member_name}
             </Link>
           ) : (
-            <span className="font-medium">{c.purpose === "requested_callback" ? "Callback they asked for" : "Renewal call"}</span>
+            <span className="font-medium">{c.purpose === "requested_callback" ? "Callback they asked for" : followUp ? "Follow-up after a call" : "Renewal call"}</span>
           )}
           <p className="truncate text-xs text-muted">
             {dateTime(c.sent_at ?? c.created_at, me!.gym!.timezone)}
@@ -105,7 +106,7 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
               aria-expanded={open}
               className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-muted hover:bg-raised hover:text-text"
             >
-              Transcript <ChevronDown className={`size-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
+              {followUp ? "Message" : "Transcript"} <ChevronDown className={`size-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
             </button>
           ) : (
             <span className="w-22 max-sm:hidden" aria-hidden />

@@ -23,7 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
-from app import dispatcher, gyms, inbound, main, models, optout, policy, routes
+from app import calls, dispatcher, gyms, inbound, main, models, optout, policy, routes
 from app.channels import registry
 from app.channels.base import Rejected, RetryLater
 from app.config import settings
@@ -51,9 +51,12 @@ class Clock:
 class FakeChannel:
     def __init__(self):
         self.sent, self.replies, self.error = [], [], None
+        self.follow_ups = []  # what each message after a call said
 
     def send_outreach(self, member, contact):
         self.sent.append(member.id)
+        if contact.purpose == "follow_up":
+            self.follow_ups.append(contact.transcript)
         if self.error:
             raise self.error
         return f"p-{contact.id}"
@@ -67,7 +70,7 @@ def fresh(monkeypatch):
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     Clock.now = NOON
-    for mod in (dispatcher, gyms, inbound, routes):
+    for mod in (calls, dispatcher, gyms, inbound, routes):
         monkeypatch.setattr(mod, "utcnow", lambda: Clock.now)
     with SessionLocal() as db:
         gym = Gym(name="Iron Temple")  # the defaults: 10:00-19:00 India time, Monday to Saturday, 3 calls at once
@@ -398,10 +401,11 @@ def test_callback_happens_once_on_the_day(ch):
     client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{cid}", "status": "completed",
                 "transcript": "user: don't call me now, call tomorrow"})
     dispatcher.tick(Clock.now)
-    assert len(ch.sent) == 1
+    calls_sent = lambda: sum(c.channel == "voice" and c.sent_at is not None for c in contacts())
+    assert calls_sent() == 1 and ch.follow_ups == ["We'll call you again on the day you asked for"]
     Clock.now = datetime(2026, 12, 24, 4, 31)  # 10:01 IST, inside the 48h gap but they asked
     dispatcher.tick(Clock.now), dispatcher.tick(Clock.now)
-    assert len(ch.sent) == 2
+    assert calls_sent() == 2 and len(ch.follow_ups) == 1
 
 
 def test_call_me_by_text(ch):
@@ -445,6 +449,68 @@ def test_offers_come_from_the_members_own_gym(ch):
     dispatcher.tick(Clock.now)
     offers = tool("get-eligible-offers", contact_id=contacts()[0].id, reason="price").json()["offers"]
     assert [o["description"] for o in offers] == ["Off-peak Monthly for 30 days at ₹1080 (10% off)"]
+
+
+# --- the WhatsApp message after a call ---
+def finish(cid, **p):
+    """Bolna reports the call finished, twice (it retries), and then the worker runs."""
+    for _ in range(2):
+        body = {"id": f"p-{cid}", "status": "completed", **p}
+        assert client.post("/webhooks/bolna", headers=BOLNA, json=body).status_code == 200
+    dispatcher.tick(Clock.now)
+    dispatcher.tick(Clock.now)
+
+
+def test_follow_up_lists_the_offers_after_the_call(ch):
+    add()
+    cid = start_call()
+    tool("get-eligible-offers", contact_id=cid, reason="price")
+    dispatcher.tick(Clock.now)
+    assert ch.follow_ups == []  # not while they are still talking
+    finish(cid)
+    assert len(ch.follow_ups) == 1 and "999" in ch.follow_ups[0] and "1620" in ch.follow_ups[0]
+    Clock.now += timedelta(hours=49)
+    assert why() == "ok"  # it didn't use up one of the three attempts
+
+
+def test_follow_up_confirms_what_they_accepted(ch):
+    add()
+    cid = start_call()
+    offers = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"]
+    tool("accept-offer", contact_id=cid, offer_id=offers[1]["offer_id"])
+    finish(cid)
+    assert len(ch.follow_ups) == 1 and "1620" in ch.follow_ups[0] and "999" not in ch.follow_ups[0]
+
+
+@pytest.mark.parametrize("outcome", ["declined", "moved_away", "do_not_contact", "complaint", "wants_manager"])
+def test_no_follow_up_after_a_no_or_a_problem(ch, outcome):
+    add()
+    cid = start_call()
+    tool("log-outcome", contact_id=cid, outcome=outcome)
+    finish(cid)
+    assert ch.follow_ups == []
+
+
+@pytest.mark.parametrize("member,update", [
+    ({"consent_whatsapp": False}, {}),
+    ({}, {"answered_by_voice_mail": True}),
+    ({}, {"status": "no-answer"}),
+    ({}, {"transcript": "user: don't call me again"})])
+def test_no_follow_up_without_consent_or_an_answer(ch, member, update):
+    add(**member)
+    finish(start_call(), **update)
+    assert ch.follow_ups == []
+
+
+def test_late_follow_up_waits_for_the_morning(ch):
+    add()
+    cid = start_call()
+    Clock.now = NOON + timedelta(hours=8)  # 20:00
+    finish(cid)
+    assert ch.follow_ups == []
+    Clock.now = NOON + timedelta(hours=22, minutes=30)  # 10:30 the next day
+    dispatcher.tick(Clock.now)
+    assert len(ch.follow_ups) == 1
 
 
 # --- signing in, and many gyms ---
@@ -634,7 +700,19 @@ def test_real_payloads(monkeypatch):
     call, wa = seen.values()
     assert call["user_data"]["contact_id"] == "c1" and call["retry_config"] == {"enabled": False}
     assert call["user_data"]["gym_name"] == "Iron Temple"
-    assert wa["type"] == "template"
+    assert wa["type"] == "template" and wa["template"]["name"] == "renewal_reminder"
+
+    with SessionLocal() as db:
+        m = db.get(Member, 1)
+        c = Contact(id="c2", purpose="follow_up", transcript="You chose Monthly")
+        send = registry._real["whatsapp"].send_outreach
+        send(m, c)
+        wa = list(seen.values())[1]["template"]
+        assert wa["name"] == "call_followup"
+        assert [p["text"] for p in wa["components"][0]["parameters"]] == ["M1", "Iron Temple", "You chose Monthly"]
+        m.last_whatsapp_inbound_at = models.utcnow()  # they wrote to us today, so no template is needed
+        send(m, c)
+        assert "You chose Monthly. " in list(seen.values())[1]["text"]["body"].replace("\n", " ")
 
 
 # --- production behaviour ---

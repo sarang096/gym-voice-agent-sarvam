@@ -2,8 +2,8 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import optout
-from .models import Contact, locked
+from . import followup, optout
+from .models import Contact, locked, utcnow
 
 STATUS = {"in-progress": "in_progress", "call-disconnected": "ended", "completed": "completed",
           "no-answer": "no_answer", "busy": "no_answer", "failed": "failed", "error": "failed", "stopped": "failed",
@@ -28,9 +28,11 @@ def apply_update(db: Session, p: dict) -> bool:
     if status == "completed" and p.get("answered_by_voice_mail"):
         status = "no_answer"
     c.provider_id = c.provider_id or p.get("id")
+    just_completed = False
     # Only move forward: a late "in-progress" must not put a finished call back on the line
     if c.status in OPEN and STEP.get(status, len(STEP)) > STEP[c.status]:
         c.status, c.note = status, p.get("error_message") or None
+        just_completed = status == "completed"
     if p.get("transcript") and not c.transcript:
         c.transcript = p["transcript"]
         # Safety net for when the agent forgets to call log-outcome
@@ -40,4 +42,6 @@ def apply_update(db: Session, p: dict) -> bool:
             c.outcome = "do_not_contact"
         elif intent == "unclear" and c.outcome not in ("callback", "do_not_contact"):
             optout.hold(db, c.member, "Check transcript: may have asked not to be called")
+    if just_completed and c.channel == "voice":  # after the transcript check, so an opt-out wins
+        followup.queue(db, c, utcnow())
     return True

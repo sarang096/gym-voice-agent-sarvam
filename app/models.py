@@ -127,7 +127,7 @@ class Contact(Base):
     member_id: Mapped[int] = mapped_column(ForeignKey("members.id"), index=True)
     campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id"), index=True)
     channel: Mapped[str]  # voice | whatsapp
-    purpose: Mapped[str]  # renewal | requested_callback
+    purpose: Mapped[str]  # renewal | requested_callback | follow_up (WhatsApp, after a call)
     # queued -> sending -> sent -> in_progress -> ended (hung up, line free) -> completed | no_answer | failed
     # queued -> skipped (rules said no) ; sending -> not_sent (provider rejected it)
     status: Mapped[str] = mapped_column(default="queued", index=True)
@@ -140,7 +140,7 @@ class Contact(Base):
     provider_id: Mapped[str | None] = mapped_column(index=True)
     reason: Mapped[str | None]
     outcome: Mapped[str | None]
-    transcript: Mapped[str | None] = mapped_column(Text)
+    transcript: Mapped[str | None] = mapped_column(Text)  # for a follow_up: what the message says
 
     member: Mapped[Member] = relationship()
 

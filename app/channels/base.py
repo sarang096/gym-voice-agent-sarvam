@@ -34,3 +34,8 @@ def outreach_text(member: Member) -> str:
     return (f"Hi {member.name}, this is {member.gym.name}'s assistant (automated). Your {member.plan.name} plan "
             f"has its renewal date on {member.expiry_date:%d %b %Y}.\n\n"
             "Reply OFFERS to see your options, CALL ME for a call, or STOP and we won't contact you again.")
+
+
+def follow_up_text(member: Member, contact: Contact) -> str:
+    return (f"Hi {member.name}, thanks for speaking with {member.gym.name}. {contact.transcript}.\n\n"
+            "Reply OFFERS to see all plans, CALL ME for another call, or STOP to opt out.")

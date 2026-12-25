@@ -95,6 +95,10 @@ Platform-wide, in `.env`: transcripts and messages are wiped after `RETENTION_DA
 A call the member asked for skips the renewal window, the 48-hour gap and the consent flag.
 It still respects opt-outs, holds and hours.
 
+When a member answers a call, a WhatsApp follow-up goes out once the call is finished, with what was offered or
+agreed. It needs WhatsApp consent and respects opt-outs, holds and hours, but isn't counted as another attempt. Nobody
+gets one after saying no, complaining or asking for the manager.
+
 Opting out blocks all channels, is stored by phone number, and is undone only when the member sends START.
 It triggers from a STOP or "don't call me" message, from the agent during a call, or from the call transcript.
 Something like "don't call me now, call tomorrow" in a message pauses the member until you release the hold.
@@ -115,7 +119,10 @@ Your backend needs a public HTTPS URL. While developing, use a tunnel such as ng
 
 1. Create a Meta app with WhatsApp and fill the `WHATSAPP_` values. Copy the API version from Meta's dashboard.
 2. Set the webhook to `https://YOUR-BACKEND/webhooks/whatsapp` and subscribe to `messages`.
-3. Get a template named `renewal_reminder` approved, with three body variables: name, plan, renewal date. Example:
+3. For the message after a call, get a template named `call_followup` approved, with three body variables: name, gym,
+   what was offered. Example: "Hi {{1}}, thanks for speaking with {{2}}. {{3}}. Reply OFFERS to see all plans, CALL ME
+   for another call, or STOP to opt out." Quick-reply buttons named Offers, Call me and Stop work too.
+4. Only for WhatsApp campaigns: get a template named `renewal_reminder` approved, with three body variables: name, plan, renewal date. Example:
    "Hi {{1}}, your {{2}} plan has its renewal date on {{3}}. Reply OFFERS for options, CALL ME for a call, or STOP to opt out."
 
 ## Deploy

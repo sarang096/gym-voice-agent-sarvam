@@ -16,7 +16,7 @@ from .models import Contact, Gym, Member, Suppression
 # These never reached the member, so they don't use up an attempt.
 NOT_COUNTED = ("queued", "skipped", "not_sent")
 CHANNELS = ("voice", "whatsapp")
-PURPOSES = ("renewal", "requested_callback")
+PURPOSES = ("renewal", "requested_callback", "follow_up")
 
 
 @dataclass
@@ -66,8 +66,9 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
     if purpose != "requested_callback" and not getattr(member, f"consent_{channel}"):
         return no(f"no_{channel}_consent")
 
-    # 2. There must be a reason to contact them right now
-    if member.closed_for_expiry == member.expiry_date:
+    # 2. There must be a reason to contact them right now.
+    # A follow-up is part of the call they just answered, so steps 2 and 3 don't apply to it.
+    if purpose != "follow_up" and member.closed_for_expiry == member.expiry_date:
         return no("renewal_already_settled")
     if purpose == "renewal":
         days_left = (member.expiry_date - today).days
@@ -86,7 +87,7 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
             Contact.member_id == member.id, Contact.status.not_in(NOT_COUNTED)))
         if last and now - last < timedelta(hours=gym.min_gap_hours):
             return no("contacted_recently")
-    else:
+    elif purpose == "requested_callback":
         callbacks = db.scalar(select(func.count()).select_from(
             _reached(db, member, for_expiry=member.expiry_date, purpose="requested_callback").subquery()))
         if callbacks >= gym.max_callbacks:

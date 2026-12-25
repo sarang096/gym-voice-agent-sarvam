@@ -4,7 +4,7 @@ import httpx
 
 from ..config import settings
 from ..models import Contact, Member, utcnow
-from .base import Rejected, outreach_text, raise_for_rejection
+from .base import Rejected, follow_up_text, outreach_text, raise_for_rejection
 
 
 class WhatsApp:
@@ -22,12 +22,18 @@ class WhatsApp:
 
     def send_outreach(self, member: Member, contact: Contact) -> str:
         # Free text only works within 24h of the member's last message.
+        follow_up = contact.purpose == "follow_up"
         last = member.last_whatsapp_inbound_at
         if last and utcnow() - last < timedelta(hours=23):
-            return self._post(member, {"type": "text", "text": {"body": outreach_text(member)}})
-        values = [member.name, member.plan.name, f"{member.expiry_date:%d %b %Y}"]
+            text = follow_up_text(member, contact) if follow_up else outreach_text(member)
+            return self._post(member, {"type": "text", "text": {"body": text}})
+        if follow_up:
+            template, values = settings.whatsapp_followup_template, [member.name, member.gym.name, contact.transcript]
+        else:
+            template = settings.whatsapp_template
+            values = [member.name, member.plan.name, f"{member.expiry_date:%d %b %Y}"]
         return self._post(member, {"type": "template", "template": {
-            "name": settings.whatsapp_template,
+            "name": template,
             "language": {"code": settings.whatsapp_template_lang},
             "components": [{"type": "body", "parameters": [{"type": "text", "text": v} for v in values]}]}})
 

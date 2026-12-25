@@ -34,7 +34,8 @@ class Settings(BaseSettings):
     whatsapp_phone_number_id: str = ""
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
-    whatsapp_template: str = "renewal_reminder"
+    whatsapp_template: str = "renewal_reminder"  # for WhatsApp campaigns
+    whatsapp_followup_template: str = "call_followup"  # sent after a call they answered
     whatsapp_template_lang: str = "en"
     whatsapp_api_version: str = "v23.0"
 
