@@ -20,7 +20,7 @@ export function Meters({ rows, total }: { rows: { label: string; value: number }
   );
 }
 
-/** The renewal funnel as a meter list: one row per step, a name, one number, and a bar.
+/** The funnel from call to payment as a meter list: one row per step, a name, one number, and a bar.
  * Each bar is that step's share of the first step. Hover a row for the exact share. */
 export function Funnel({ steps }: { steps: { label: string; value: number }[] }) {
   const base = steps[0]?.value ?? 0;

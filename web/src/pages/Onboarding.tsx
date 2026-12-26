@@ -119,7 +119,7 @@ export default function Onboarding() {
             <div key="members" className="animate-fade-up">
               <h1 className="headline text-5xl">Add members</h1>
               <p className="mt-3 text-sm text-muted">
-                {name} is ready, with five starter plans you can edit later. How do you want to begin?
+                {name} is ready, with six starter plans you can edit later. How do you want to begin?
               </p>
               <div className="mt-8 space-y-3" role="radiogroup">
                 {[
@@ -127,7 +127,7 @@ export default function Onboarding() {
                     on: true,
                     icon: Sparkles,
                     title: "Try it with sample members",
-                    text: "Seven made-up members with fake numbers, a few ending this week. Nobody real can be called.",
+                    text: "Nine made-up people with fake numbers: a few plans end this week, and two want to join. Nobody real can be called.",
                   },
                   { on: false, icon: UserPlus, title: "Start with an empty gym", text: "Add your own members one at a time." },
                 ].map(({ on, icon: Icon, title, text }) => (

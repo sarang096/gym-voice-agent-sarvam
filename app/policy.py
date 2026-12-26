@@ -16,7 +16,7 @@ from .models import Contact, Gym, Member, Suppression
 # These never reached the member, so they don't use up an attempt.
 NOT_COUNTED = ("queued", "skipped", "not_sent")
 CHANNELS = ("voice", "whatsapp")
-PURPOSES = ("renewal", "requested_callback", "follow_up")
+PURPOSES = ("renewal", "joining", "requested_callback", "follow_up")
 
 
 @dataclass
@@ -41,6 +41,11 @@ def is_suppressed(db: Session, gym_id: int, phone: str) -> bool:
         Suppression.phone == phone, or_(Suppression.gym_id == gym_id, Suppression.gym_id.is_(None))).limit(1)) is not None
 
 
+def outreach_purpose(member: Member) -> str:
+    """Why we would contact them first: about joining if they aren't a member yet, else about their renewal."""
+    return "joining" if member.status == "new" else "renewal"
+
+
 def _reached(db: Session, member: Member, **filters):
     q = select(Contact).where(Contact.member_id == member.id, Contact.status.not_in(NOT_COUNTED))
     return q.filter_by(**filters)
@@ -50,6 +55,7 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
     no = lambda code, wait=False: Decision(False, code, wait)
     gym = member.gym
     today = local(now, gym).date()
+    new = member.status == "new"  # they asked about joining, on the day in expiry_date
 
     # 1. Hard stops
     if not settings.outbound_enabled:
@@ -58,8 +64,14 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
         return no("unknown_channel_or_purpose")
     if is_suppressed(db, member.gym_id, member.phone):
         return no("opted_out")
-    if member.status != "active":
+    if member.status == "left":
         return no("member_left")
+    if purpose == "joining" and not new:
+        return no("already_joined")  # for example at the desk, while this call was waiting
+    if purpose == "renewal" and new:
+        return no("not_a_member_yet")
+    if purpose == "joining" and channel == "whatsapp":
+        return no("calls_only")  # the approved WhatsApp template is about a renewal date
     if member.on_hold_reason:
         return no("on_hold")
     # Asking for a call is itself permission for that one call
@@ -69,18 +81,18 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
     # 2. There must be a reason to contact them right now.
     # A follow-up is part of the call they just answered, so steps 2 and 3 don't apply to it.
     if purpose != "follow_up" and member.closed_for_expiry == member.expiry_date:
-        return no("renewal_already_settled")
-    if purpose == "renewal":
+        return no("already_answered" if new else "renewal_already_settled")
+    if purpose in ("renewal", "joining"):
         days_left = (member.expiry_date - today).days
         if days_left > gym.days_before_expiry:
             return no("not_due_yet")
         if days_left < -gym.days_after_expiry:
-            return no("service_over")
+            return no("asked_too_long_ago" if new else "service_over")
 
     # 3. Frequency, counted across all channels together
-    if purpose == "renewal":
+    if purpose in ("renewal", "joining"):
         attempts = db.scalar(select(func.count()).select_from(
-            _reached(db, member, for_expiry=member.expiry_date, purpose="renewal").subquery()))
+            _reached(db, member, for_expiry=member.expiry_date, purpose=purpose).subquery()))
         if attempts >= gym.max_attempts:
             return no("max_attempts_reached")
         last = db.scalar(select(func.max(Contact.sent_at)).where(

@@ -3,10 +3,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 
 JWT_SECRET = "test-only-signing-secret-0123456789abcdef"
 # Every setting the tests depend on, so a developer's own .env can't change the results
@@ -23,7 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
-from app import calls, dispatcher, gyms, inbound, main, models, optout, policy, routes
+from app import calls, dispatcher, followup, gyms, inbound, main, models, optout, policy, routes
 from app.channels import registry
 from app.channels.base import Rejected, RetryLater
 from app.config import settings
@@ -464,6 +466,48 @@ def test_member_can_ask_for_any_other_plan(ch):
     assert len(waiting) == 1
 
 
+def test_agent_explains_a_plan_from_the_owners_description(ch):
+    add()
+    change = lambda plan, text: client.patch(f"/api/plans/{plan}", headers=OWNER, json={"description": text})
+    assert change(1, "Weights, cardio and a trainer.").json()["description"] == "Weights, cardio and a trainer."
+    assert change(3, "Everything, all year. ").status_code == 200
+    assert change(3, "x" * 601).status_code == 422
+    cid = start_call()
+    got = tool("get-eligible-offers", contact_id=cid, reason="price").json()
+    # The owner wrote nothing about Off-peak, but its limit is stated anyway
+    assert [o["details"] for o in got["offers"]] == [
+        "The front desk can explain what it includes.\nIt is valid in off-peak hours only.", "Weights, cardio and a trainer."]
+    assert got["other_plans"][0]["details"] == "Everything, all year.\nIt works out to about ₹1151 a month."
+    assert change(1, "").json()["description"] == ""  # and the owner can take it out again
+
+
+def test_every_offer_can_be_explained(ch):
+    add(visits_last_30_days=20)
+    cid = start_call()
+    first = lambda reason: tool("get-eligible-offers", contact_id=cid, reason=reason).json()["offers"][0]
+    assert "₹12600 (10% off)" in first("happy")["description"]
+    assert first("happy")["details"].endswith("It works out to about ₹1036 a month.")  # from the reduced price
+    assert "30 days later" in first("travelling")["details"]
+    assert "It is free" in first("no_results")["details"]
+
+
+def test_asking_for_a_discount_later_in_the_call(ch):
+    """A member who first only wanted to hear about plans still gets the discount the gym allows."""
+    add()
+    cid = start_call()
+    first = tool("get-eligible-offers", contact_id=cid, reason="other").json()
+    assert first["offers"][0]["description"] == "Monthly for 30 days at ₹1800"
+    assert "call this again with reason price" in first["say"]
+    second = tool("get-eligible-offers", contact_id=cid, reason="price").json()
+    assert second["offers"][1]["description"] == "Monthly for 30 days at ₹1620 (10% off)"
+    assert "no bigger discount" in second["say"] and "again" not in second["say"]
+    with SessionLocal() as db:  # the message after the call doesn't list Monthly at both prices
+        assert followup.summary(db, db.get(Contact, cid)) == (
+            "Here is what we can offer you: Monthly for 30 days at ₹1620 (10% off); "
+            "Off-peak for 30 days at ₹999, off-peak hours only")
+    assert tool("accept-offer", contact_id=cid, offer_id=second["offers"][1]["offer_id"]).json()["ok"]
+
+
 def test_offer_from_another_call_is_refused(ch):
     add(), add(n=2)
     a = start_call(1)
@@ -478,6 +522,183 @@ def test_offers_come_from_the_members_own_gym(ch):
     dispatcher.tick(Clock.now)
     offers = tool("get-eligible-offers", contact_id=contacts()[0].id, reason="price").json()["offers"]
     assert [o["description"] for o in offers] == ["Off-peak Monthly for 30 days at ₹1080 (10% off), off-peak hours only"]
+
+
+# --- people who want to join ---
+def add_new(days_ago=0, n=1, **kw):
+    """Someone who asked about joining. The plan to offer them first is a plan for new members."""
+    with SessionLocal() as db:
+        plan = db.scalar(select(Plan).where(Plan.new_members_only))
+        if not plan:
+            plan = Plan(gym_id=1, name="First Month", price=1500, duration_days=30, new_members_only=True)
+            db.add(plan)
+            db.commit()
+    add(-days_ago, n, **{"status": "new", "plan_id": plan.id, **kw})
+
+
+def call_new(ch):
+    campaign(segment="new")
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1]
+    return contacts()[0].id
+
+
+def test_someone_new_becomes_a_member_once_they_pay(ch):
+    add_new()
+    cid = call_new(ch)
+    assert contacts()[0].purpose == "joining"
+    got = tool("get-eligible-offers", contact_id=cid, reason="happy").json()
+    assert [o["description"] for o in got["offers"]] == ["First Month for 30 days at ₹1500, first plan only"]
+    assert "only for someone's first plan" in got["offers"][0]["details"]
+    assert [p["description"].split(" for ")[0] for p in got["other_plans"]] == ["Off-peak", "Monthly", "Annual"]
+    yes = got["offers"][0]["offer_id"]
+    assert "once they pay ₹1500" in tool("accept-offer", contact_id=cid, offer_id=yes).json()["say"]
+    numbers = lambda: [client.get("/api/stats", headers=OWNER).json()[k] for k in
+                       ("members", "new_people", "said_yes", "awaiting_payment", "joined", "renewed")]
+    assert numbers() == [0, 1, 1, 1, 0, 0] and why(purpose="joining") == "already_answered"
+    m = client.post(f"/api/offers/{yes}/mark-paid", headers=OWNER).json()
+    assert (m["status"], m["plan"], m["settled"]) == ("active", "First Month", None)
+    assert expiry() == NOON.date() + timedelta(days=30) and why() == "not_due_yet"  # the next call is about renewing
+    assert numbers() == [1, 0, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("reason,plans", [
+    ("other", ["First Month"]), ("price", ["Off-peak", "First Month"]), ("no_results", [None, "First Month"]),
+    ("no_time", ["First Month"]), ("travelling", ["First Month"])])  # there is no membership to freeze yet
+def test_what_someone_new_is_offered(ch, reason, plans):
+    add_new()
+    cid = call_new(ch)
+    tool("get-eligible-offers", contact_id=cid, reason=reason)
+    with SessionLocal() as db:
+        offers = db.scalars(select(models.Offer)).all()
+        assert sorted(o.plan.name if o.plan else o.kind for o in offers) == sorted(p or "trainer_session" for p in plans)
+
+
+def test_too_expensive_brings_up_the_plan_for_new_members(ch):
+    add_new(n=2)
+    add_new(plan_id=3, consent_voice=True)  # the owner picked Annual to offer first
+    campaign(segment="new")
+    dispatcher.tick(Clock.now)
+    cid = next(c.id for c in contacts() if c.member_id == 1)
+    offers = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"]
+    assert [o["description"] for o in offers] == ["First Month for 30 days at ₹1500, first plan only",
+                                                  "Annual for 365 days at ₹12600 (10% off)"]
+
+
+def test_members_are_never_offered_a_plan_for_new_members(ch):
+    add_new(n=2), add()
+    cid = start_call()
+    for reason in ("price", "no_time", "travelling", "no_results", "happy", "other"):
+        assert "First Month" not in tool("get-eligible-offers", contact_id=cid, reason=reason).text
+    assert tool("accept-offer", contact_id=cid, offer_id="plan-4").json()["ok"] is False
+    whatsapp("OFFERS"), whatsapp("OFFERS", n=2, mid="m2")
+    assert "First Month" not in ch.replies[0] and "First Month for 30 days at ₹1500, first plan only" in ch.replies[1]
+
+
+def test_after_their_first_plan_they_go_on_with_a_regular_one(ch):
+    add_new(n=2), add(plan_id=4)
+    got = tool("get-eligible-offers", contact_id=start_call(), reason="happy").json()
+    assert [o["description"] for o in got["offers"]] == ["Monthly for 30 days at ₹1800"]
+    assert got["say"].startswith("Their current plan was for new members only")
+
+
+@pytest.mark.parametrize("kw,code", [
+    ({}, "ok"), ({"days_ago": 7}, "ok"), ({"days_ago": 8}, "asked_too_long_ago"), ({"on_hold_reason": "x"}, "on_hold"),
+    ({"consent_voice": False}, "no_voice_consent"), ({"status": "active"}, "already_joined")])
+def test_rules_for_someone_new(kw, code):
+    add_new(**kw)
+    assert why(purpose="joining") == code
+
+
+def test_someone_new_is_only_phoned_and_never_about_a_renewal():
+    add_new(), add(n=2), add_new(9, n=3)
+    names = lambda r, key: [x["name"] for x in r[key]]
+    assert names(campaign(preview=True), "contacting") == ["M2"]  # "both" means both kinds of renewal
+    assert names(campaign(segment="new", preview=True), "contacting") == ["M1"]
+    assert campaign(segment="new", channel="whatsapp")["blocked"] == [{"member_id": 1, "name": "M1", "why": "calls_only"}]
+    assert campaign(segment="new", channel="auto")["contacting"][0]["channel"] == "voice"
+    assert why() == "not_a_member_yet"
+    assert client.get("/api/members/1/can-contact", headers=OWNER).json()["voice"]["code"] == "ok"
+
+
+def test_three_tries_for_someone_new(ch):
+    add_new()
+    for day in (0, 2, 4, 6):
+        Clock.now = NOON + timedelta(days=day, minutes=day)
+        client.post("/api/contacts", headers=OWNER, json={"member_id": 1})
+        dispatcher.tick(Clock.now)
+        for c in contacts():
+            client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{c.id}", "status": "no-answer"})
+    assert len(ch.sent) == 3 and why(purpose="joining") == "max_attempts_reached"
+
+
+def test_joining_at_the_desk_stops_the_waiting_call(ch):
+    add_new()
+    campaign(segment="new")
+    join = lambda **body: client.patch("/api/members/1", headers=OWNER, json={"status": "active", **body})
+    assert join().status_code == 422  # without an end date they would look like a member whose plan is over
+    assert join(plan_id=1, expiry_date="2027-01-22").json()["status"] == "active"
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [] and contacts()[0].note == "already_joined"
+
+
+def test_a_yes_settled_at_the_desk_is_not_waiting_for_payment(ch):
+    add_new()
+    cid = call_new(ch)
+    offer = tool("get-eligible-offers", contact_id=cid, reason="happy").json()["offers"][0]["offer_id"]
+    tool("accept-offer", contact_id=cid, offer_id=offer)
+    waiting = lambda: len(client.get("/api/needs-attention", headers=OWNER).json()["awaiting_payment"])
+    assert waiting() == client.get("/api/stats", headers=OWNER).json()["awaiting_payment"] == 1
+    client.patch("/api/members/1", headers=OWNER, json={"status": "active", "expiry_date": "2027-01-22"})
+    assert waiting() == client.get("/api/stats", headers=OWNER).json()["awaiting_payment"] == 0
+
+
+def test_a_yes_that_became_a_no_is_not_waiting_for_payment(ch):
+    add_new()
+    cid = call_new(ch)
+    offer = tool("get-eligible-offers", contact_id=cid, reason="happy").json()["offers"][0]["offer_id"]
+    tool("accept-offer", contact_id=cid, offer_id=offer)
+    client.post("/api/members/1/left", headers=OWNER)  # they never came
+    assert client.get("/api/needs-attention", headers=OWNER).json()["awaiting_payment"] == []
+
+
+def test_someone_new_can_say_no_and_ask_again_later(ch):
+    add_new()
+    m = client.post("/api/members/1/left", headers=OWNER).json()
+    assert (m["status"], m["settled"]) == ("new", "declined") and why(purpose="joining") == "already_answered"
+    client.patch("/api/members/1", headers=OWNER, json={"expiry_date": NOON.date().isoformat()})  # the same day
+    cid = call_new(ch)
+    tool("log-outcome", contact_id=cid, outcome="moved_away")
+    m = client.get("/api/members/1", headers=OWNER).json()
+    assert (m["status"], m["settled"]) == ("new", "moved_away")  # they were never a member, so they didn't leave
+
+
+def test_someone_new_can_ask_for_a_later_call(ch):
+    add_new()
+    cid = call_new(ch)
+    assert tool("log-outcome", contact_id=cid, outcome="callback", callback_date="2026-12-24").json()["ok"]
+    finish(cid)
+    Clock.now = datetime(2026, 12, 24, 4, 31)  # 10:01 the next morning
+    dispatcher.tick(Clock.now)
+    assert [c.purpose for c in contacts() if c.channel == "voice" and c.sent_at] == ["joining", "requested_callback"]
+
+
+def test_message_after_a_call_with_someone_new(ch):
+    add_new()
+    finish(call_new(ch))
+    assert ch.follow_ups == ["You asked about joining, and the front desk can answer anything else"]
+
+
+def test_owner_adds_someone_who_wants_to_join():
+    body = {"name": "Ananya Das", "phone": "+919812345678", "plan_id": 1, "consent_voice": True}
+    add_person = lambda **kw: client.post("/api/members", headers=OWNER, json={**body, **kw})
+    assert add_person().status_code == 422  # a member needs an end date
+    m = add_person(status="new").json()
+    assert (m["status"], m["expiry_date"]) == ("new", "2026-12-23")  # the day they asked
+    assert add_person(status="new").status_code == 409
+    assert add_person(status="new", phone="+919812345679", expiry_date="2026-12-20").json()["expiry_date"] == "2026-12-20"
+    change = lambda **kw: client.patch("/api/plans/1", headers=OWNER, json=kw).json()["new_members_only"]
+    assert change(new_members_only=True) is True and change(price=1700) is True and change(new_members_only=False) is False
 
 
 # --- the WhatsApp message after a call ---
@@ -509,6 +730,18 @@ def test_follow_up_confirms_what_they_accepted(ch):
     tool("accept-offer", contact_id=cid, offer_id=offers[1]["offer_id"])
     finish(cid)
     assert len(ch.follow_ups) == 1 and "1620" in ch.follow_ups[0] and "999" not in ch.follow_ups[0]
+
+
+def test_a_late_declined_does_not_undo_a_yes(ch):
+    add()
+    cid = start_call()
+    offer = tool("get-eligible-offers", contact_id=cid, reason="price").json()["offers"][0]
+    tool("accept-offer", contact_id=cid, offer_id=offer["offer_id"])
+    assert tool("log-outcome", contact_id=cid, outcome="declined").json()["ok"]
+    with SessionLocal() as db:
+        assert db.get(Member, 1).closed_reason == "awaiting_payment" and db.get(Contact, cid).outcome == "accepted"
+    tool("log-outcome", contact_id=cid, outcome="do_not_contact")  # this one always counts
+    assert why() == "opted_out"
 
 
 @pytest.mark.parametrize("outcome", ["declined", "moved_away", "do_not_contact", "complaint", "wants_manager"])
@@ -566,10 +799,16 @@ def test_new_owner_sets_up_their_gym():
     assert r.status_code == 201 and r.json()["call_start_hour"] == 10
     assert client.post("/api/gym", headers=new, json={"name": "A second gym"}).status_code == 409
     plans = client.get("/api/plans", headers=new).json()
-    assert [p["name"] for p in plans] == ["Off-peak Monthly", "Monthly", "Quarterly", "Half-yearly", "Yearly"]
-    assert client.post("/api/gym/sample-members", headers=new).json() == {"added": 7}
+    assert [p["name"] for p in plans] == ["Off-peak Monthly", "New Member Monthly", "Monthly", "Quarterly", "Half-yearly",
+                                          "Yearly"]
+    assert [p["name"] for p in plans if p["new_members_only"]] == ["New Member Monthly"]
+    for p in plans:  # each starts with an example description, short enough to save again and without a price
+        assert "trainer" in p["description"] and "₹" not in p["description"]
+        assert client.patch(f"/api/plans/{p['id']}", headers=new, json=p).json() == p
+    assert client.post("/api/gym/sample-members", headers=new).json() == {"added": 9}
     assert client.post("/api/gym/sample-members", headers=new).status_code == 409
-    assert len(client.get("/api/members", headers=new).json()) == 7
+    people = client.get("/api/members", headers=new).json()
+    assert [p["plan"] for p in people if p["status"] == "new"] == ["New Member Monthly"] * 2 and len(people) == 9
     assert client.get("/api/members", headers=OWNER).json() == []  # Iron Temple sees none of them
 
 
@@ -730,6 +969,8 @@ def test_real_payloads(monkeypatch):
     assert call["user_data"]["contact_id"] == "c1" and call["retry_config"] == {"enabled": False}
     assert call["user_data"]["gym_name"] == "Iron Temple"
     assert wa["type"] == "template" and wa["template"]["name"] == "renewal_reminder"
+    # A variable the app doesn't send would be read out loud
+    assert set(re.findall(r"{{(\w+)}}", (Path(__file__).parent.parent / "agent/prompt.md").read_text(encoding="utf-8"))) <= call["user_data"].keys()
 
     with SessionLocal() as db:
         m = db.get(Member, 1)
@@ -742,6 +983,10 @@ def test_real_payloads(monkeypatch):
         m.last_whatsapp_inbound_at = models.utcnow()  # they wrote to us today, so no template is needed
         send(m, c)
         assert "You chose Monthly. " in list(seen.values())[1]["text"]["body"].replace("\n", " ")
+        m.status = "new"  # the agent must not talk about a plan they don't have
+        registry._real["voice"].send_outreach(m, Contact(id="c3", purpose="joining"))
+    about = list(seen.values())[0]["user_data"]
+    assert (about["plan_name"], about["expiry_date"], about["call_purpose"]) == ("none", "none", "joining")
 
 
 # --- production behaviour ---

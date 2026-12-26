@@ -21,11 +21,11 @@ export type Member = {
   name: string;
   phone: string;
   plan_id: number;
-  plan: string;
-  expiry_date: string;
+  plan: string; // for someone new: the plan to offer them first
+  expiry_date: string; // for someone new: the day they asked about joining
   visits_last_30_days: number;
   language: string;
-  status: "active" | "left";
+  status: "new" | "active" | "left";
   consent_voice: boolean;
   consent_whatsapp: boolean;
   opted_out: boolean;
@@ -56,6 +56,8 @@ export type Plan = {
   duration_days: number;
   off_peak: boolean;
   max_discount_pct: number;
+  description: string;
+  new_members_only: boolean;
 };
 
 export type Decision = { allowed: boolean; code: string; wait: boolean };
@@ -91,12 +93,14 @@ export type CampaignDetail = {
 
 export type Stats = {
   members: number;
+  new_people?: number;
   queued: number;
   calls_made: number;
   calls_answered: number;
   messages_sent: number;
   said_yes: number;
   renewed: number;
+  joined?: number;
   awaiting_payment: number;
   on_hold: number;
   opted_out: number;

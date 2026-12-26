@@ -1,6 +1,6 @@
 {
   "name": "get_eligible_offers",
-  "description": "Call this once you know why the member has not renewed, or as soon as they ask about plans or prices. Returns the offers to make, and other_plans for when they ask what else there is. These are the only plans and prices you may mention.",
+  "description": "Call this once you know what they want or what is holding them back, or as soon as they ask about plans, prices or what a plan includes. Returns the offers to make, and other_plans for when they ask what else there is. Each comes with details, to explain it from. These are the only plans, prices and details you may mention.",
   "pre_call_message": "One moment, let me check.",
   "parameters": {
     "type": "object",
@@ -19,7 +19,7 @@
           "happy",
           "other"
         ],
-        "description": "Why they have not renewed. Use happy if they simply want to renew, and other if nothing else fits."
+        "description": "What is holding them back. Use happy if they simply want to renew or join, and other if nothing else fits."
       }
     },
     "required": [

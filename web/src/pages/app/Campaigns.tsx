@@ -10,7 +10,7 @@ import { dateTime, OUTCOME, utc, why } from "../../lib/format";
 import type { Campaign, CampaignDetail, CampaignPreview } from "../../lib/types";
 import { useData } from "../../lib/useData";
 
-const YES = ["accepted", "frozen", "trainer_session", "renewed"];
+const YES = ["accepted", "frozen", "trainer_session", "renewed", "joined"];
 const CHANNELS = {
   voice: { label: "Phone calls", icon: Phone },
   whatsapp: { label: "WhatsApp", icon: MessageCircle },
@@ -33,7 +33,7 @@ export default function Campaigns() {
           </Button>
         }
       >
-        A campaign works through everyone whose plan is ending, at the pace your rules allow. You see who'll be called before it starts.
+        A campaign works through everyone whose plan is ending, or everyone who wants to join, at the pace your rules allow. You see who'll be called before it starts.
       </PageTitle>
 
       {list.error ? (
@@ -79,7 +79,7 @@ export default function Campaigns() {
                 </div>
                 <div className="mt-4 grid grid-cols-3 gap-3 text-sm">
                   <div>
-                    <p className="text-xs text-muted">Members</p>
+                    <p className="text-xs text-muted">People</p>
                     <p className="mt-0.5 font-semibold">{c.total}</p>
                   </div>
                   <div>
@@ -106,7 +106,8 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const toast = useToast();
   const today = new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short" });
-  const [form, setForm] = useState({ name: `Renewals ${today}`, segment: "both", channel: "voice", runs_for_days: 3 });
+  const nameFor = (segment: string) => `${segment === "new" ? "Joining" : "Renewals"} ${today}`;
+  const [form, setForm] = useState({ name: nameFor("both"), segment: "both", channel: "voice", runs_for_days: 3 });
   const [preview, setPreview] = useState<CampaignPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -118,7 +119,7 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
       const r = await api<CampaignPreview>("/campaigns", "POST", { ...form, preview: isPreview });
       if (isPreview) setPreview(r);
       else {
-        toast(`Campaign started: ${r.contacting.length} members in the queue`);
+        toast(`Campaign started: ${r.contacting.length} ${r.contacting.length === 1 ? "person" : "people"} in the queue`);
         navigate(`/app/campaigns/${r.campaign_id}`);
       }
     } catch (e) {
@@ -142,17 +143,18 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
           </Field>
           <fieldset>
             <legend className="mb-2 text-sm font-medium">Who to reach</legend>
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid gap-2 sm:grid-cols-2">
               {[
                 ["expiring", "Ending soon", "Plan ends in the coming days"],
                 ["expired", "Just ended", "Ended in the last few days"],
                 ["both", "Both", "Everyone around their end date"],
+                ["new", "Want to join", "Asked about joining lately"],
               ].map(([value, label, hint]) => (
                 <label
                   key={value}
                   className={`cursor-pointer rounded-xl border p-3 text-sm transition-colors ${form.segment === value ? "border-accent bg-accent/8" : "border-line hover:border-muted"}`}
                 >
-                  <input type="radio" name="segment" className="sr-only" checked={form.segment === value} onChange={() => setForm({ ...form, segment: value })} />
+                  <input type="radio" name="segment" className="sr-only" checked={form.segment === value} onChange={() => setForm({ ...form, segment: value, name: form.name === nameFor(form.segment) ? nameFor(value) : form.name })} />
                   <span className="font-semibold">{label}</span>
                   <span className="mt-0.5 block text-xs text-muted">{hint}</span>
                 </label>
@@ -238,7 +240,17 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
           )}
           {!preview.contacting.length && (
             <p className="rounded-xl border border-dashed border-line p-4 text-sm text-muted">
-              Nobody can be contacted right now. Try “Both”, or check that members have agreed to calls.
+              Nobody can be contacted right now.{" "}
+              {form.segment === "new" ? (
+                <>
+                  <Link to="/app/members?add=new" className="link">
+                    Add someone who asked about joining
+                  </Link>
+                  , and tick that they agreed to calls.
+                </>
+              ) : (
+                "Try “Both”, or check that members have agreed to calls."
+              )}
             </p>
           )}
           {error && <ErrorBox>{error}</ErrorBox>}
@@ -295,7 +307,7 @@ export function CampaignPage() {
       </PageTitle>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Stat label="Members" value={total} />
+        <Stat label="People" value={total} />
         <Stat label="Still waiting" value={waiting} sub={waiting ? "goes out as lines and hours allow" : "nobody left in the queue"} />
         <Stat label="On the line now" value={live} lit={live > 0} />
         <Stat label="Said yes" value={yes} lit={yes > 0} />
@@ -304,7 +316,7 @@ export function CampaignPage() {
       <div className="mt-4 grid gap-4 lg:grid-cols-[0.8fr_1.2fr]">
         <Card className="p-6">
           <h2 className="font-semibold">How calls ended</h2>
-          <p className="mt-1 text-xs text-muted">Out of {total} members in this campaign.</p>
+          <p className="mt-1 text-xs text-muted">Out of {total} {total === 1 ? "person" : "people"} in this campaign.</p>
           <div className="mt-6">
             {outcomes.length ? <Meters rows={outcomes} total={total} /> : <p className="text-sm text-muted">No results yet. They appear here as calls finish.</p>}
           </div>
@@ -334,7 +346,7 @@ export function CampaignPage() {
             }
           }}
         >
-          Members still waiting won't be contacted by this campaign. Calls already on the line finish normally.
+          Anyone still waiting won't be contacted by this campaign. Calls already on the line finish normally.
         </Confirm>
       )}
     </div>

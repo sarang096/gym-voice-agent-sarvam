@@ -5,7 +5,7 @@ can never see another gym's members, calls or opt-outs."""
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import ForeignKey, MetaData, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import ForeignKey, MetaData, String, Text, UniqueConstraint, create_engine, false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import settings
@@ -68,9 +68,15 @@ class Plan(Base):
     duration_days: Mapped[int]
     off_peak: Mapped[bool] = mapped_column(default=False)
     max_discount_pct: Mapped[int] = mapped_column(default=0)
+    # What the plan includes, in the owner's words. The agent explains the plan from this.
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # For someone's first plan at the gym: members are never offered it, and nobody can renew it.
+    new_members_only: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class Member(Base):
+    """Someone on a gym's list. With status "new" they asked about joining and aren't a member yet: plan_id is
+    the plan to offer them first and expiry_date is the day they asked, so the rules about dates fit them too."""
     __tablename__ = "members"
     __table_args__ = (UniqueConstraint("gym_id", "phone"),)  # the same person can belong to two gyms
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -81,7 +87,7 @@ class Member(Base):
     expiry_date: Mapped[date] = mapped_column(index=True)
     visits_last_30_days: Mapped[int] = mapped_column(default=0)
     language: Mapped[str] = mapped_column(default="english")
-    status: Mapped[str] = mapped_column(default="active")  # active | left
+    status: Mapped[str] = mapped_column(default="active")  # new | active | left
 
     consent_voice: Mapped[bool] = mapped_column(default=False)
     consent_whatsapp: Mapped[bool] = mapped_column(default=False)
@@ -127,7 +133,7 @@ class Contact(Base):
     member_id: Mapped[int] = mapped_column(ForeignKey("members.id"), index=True)
     campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id"), index=True)
     channel: Mapped[str]  # voice | whatsapp
-    purpose: Mapped[str]  # renewal | requested_callback | follow_up (WhatsApp, after a call)
+    purpose: Mapped[str]  # renewal | joining | requested_callback | follow_up (WhatsApp, after a call)
     # queued -> sending -> sent -> in_progress -> ended (hung up, line free) -> completed | no_answer | failed
     # queued -> skipped (rules said no) ; sending -> not_sent (provider rejected it)
     status: Mapped[str] = mapped_column(default="queued", index=True)
@@ -158,6 +164,8 @@ class Offer(Base):
     expires_at: Mapped[datetime]
     accepted_at: Mapped[datetime | None]
     paid_at: Mapped[datetime | None]
+
+    plan: Mapped[Plan | None] = relationship()
 
 
 class ConsentEvent(Base):

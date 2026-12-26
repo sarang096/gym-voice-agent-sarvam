@@ -17,10 +17,11 @@ from .config import settings
 from .dispatcher import enqueue
 from .models import (Campaign, Contact, Gym, GymUser, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
                      locked, new_id, utcnow)
-from .offers import accept, describe, mark_paid, offer_for_plan, offers_for, other_plans
+from .offers import accept, describe, explain, explain_offer, mark_paid, offer_for_plan, offers_for, other_plans
 
 log = logging.getLogger("tools")
-SAID_YES = ("accepted", "frozen", "trainer_session", "renewed")
+AGREED = ("accepted", "frozen", "trainer_session")  # said yes on the call
+SAID_YES = (*AGREED, "renewed", "joined")
 
 
 def get_db():
@@ -92,8 +93,9 @@ class GymChange(BaseModel):
 class NewMember(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$", examples=["+919876543210"])
-    plan_id: int
-    expiry_date: date
+    plan_id: int  # for someone new: the plan to offer them first
+    status: Literal["active", "new"] = "active"  # new: they asked about joining
+    expiry_date: date | None = None  # for someone new: the day they asked, today if left out
     visits_last_30_days: int = Field(0, ge=0)
     language: str = "english"
     consent_voice: bool = False
@@ -117,6 +119,8 @@ class NewPlan(BaseModel):
     duration_days: int = Field(ge=1)
     off_peak: bool = False
     max_discount_pct: int = Field(0, ge=0, le=100)
+    description: str = Field("", max_length=600)  # read out on calls, so it has to stay short
+    new_members_only: bool = False
 
 
 class PlanChange(BaseModel):
@@ -125,12 +129,14 @@ class PlanChange(BaseModel):
     duration_days: int | None = Field(None, ge=1)
     off_peak: bool | None = None
     max_discount_pct: int | None = Field(None, ge=0, le=100)
+    description: str | None = Field(None, max_length=600)
+    new_members_only: bool | None = None
 
 
 class NewCampaign(BaseModel):
     name: str
     channel: ChannelChoice = "voice"
-    segment: Literal["expiring", "expired", "both"] = "both"
+    segment: Literal["expiring", "expired", "both", "new"] = "both"  # both: expiring and expired
     runs_for_days: int = Field(3, ge=1, le=14)
     preview: bool = True
 
@@ -162,12 +168,23 @@ def contact_view(c: Contact) -> dict:
 
 
 def plan_view(p: Plan) -> dict:
-    return {k: getattr(p, k) for k in ("id", "name", "price", "duration_days", "off_peak", "max_discount_pct")}
+    return {k: getattr(p, k) for k in ("id", "name", "price", "duration_days", "off_peak", "max_discount_pct",
+                                       "description", "new_members_only")}
+
+
+def unpaid_offers(gym: Gym):
+    """Plans people said yes to that still wait for the money. Not if the plan was set at the desk since, or they
+    have said no since."""
+    return (select(Offer, Member.name).join(Member, Member.id == Offer.member_id)
+            .join(Contact, Contact.id == Offer.contact_id)
+            .where(Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None),
+                   Member.expiry_date == Contact.for_expiry,
+                   func.coalesce(Member.closed_reason, "").not_in(("declined", "moved_away"))))
 
 
 def pick_channel(db: Session, m: Member, choice: str, now: datetime) -> tuple[str, policy.Decision]:
     options = policy.CHANNELS if choice == "auto" else (choice,)
-    results = [(ch, policy.check(db, m, ch, "renewal", now)) for ch in options]
+    results = [(ch, policy.check(db, m, ch, policy.outreach_purpose(m), now)) for ch in options]
     return next((r for r in results if r[1].allowed or r[1].wait), results[0])
 
 
@@ -231,9 +248,12 @@ def sample_members(gym: Gym = Depends(current_gym), db: Session = Depends(get_db
 @owner.post("/members", status_code=201)
 def add_member(body: NewMember, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     find(db, Plan, body.plan_id, gym)
+    if body.status == "active" and not body.expiry_date:
+        raise HTTPException(422, "Give the date their plan ends")
     if db.scalar(select(Member).where(Member.gym_id == gym.id, Member.phone == body.phone)):
-        raise HTTPException(409, "A member with this phone already exists")
-    m = Member(gym_id=gym.id, **body.model_dump())
+        raise HTTPException(409, "Someone with this phone number is already on your list")
+    today = policy.local(utcnow(), gym).date()
+    m = Member(gym_id=gym.id, **{**body.model_dump(), "expiry_date": body.expiry_date or today})
     db.add(m)
     for ch in policy.CHANNELS:
         if getattr(m, f"consent_{ch}"):
@@ -259,8 +279,13 @@ def get_member(member_id: int, gym: Gym = Depends(current_gym), db: Session = De
 
 @owner.patch("/members/{member_id}")
 def change_member(member_id: int, body: MemberChange, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
-    """Use this when someone renews at the desk: a new expiry_date stops the reminders."""
+    """Use this when someone renews at the desk: a new expiry_date stops the reminders. When someone new joins
+    there, send status "active" with their plan and its expiry_date. When they ask again, send today's date."""
     m, changes = find(db, Member, member_id, gym), body.model_dump(exclude_none=True)
+    if m.status == "new" and changes.get("status") == "active" and "expiry_date" not in changes:
+        raise HTTPException(422, "Give the date their first plan ends")
+    if m.status == "new" and "expiry_date" in changes:
+        m.closed_for_expiry = m.closed_reason = None  # an earlier no doesn't count any more, even one from today
     if "plan_id" in changes:
         find(db, Plan, changes["plan_id"], gym)
     for field, value in changes.items():
@@ -278,7 +303,7 @@ def change_member(member_id: int, body: MemberChange, gym: Gym = Depends(current
 @owner.get("/members/{member_id}/can-contact")
 def can_contact(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     m, now = find(db, Member, member_id, gym), utcnow()
-    return {ch: policy.check(db, m, ch, "renewal", now) for ch in policy.CHANNELS}
+    return {ch: policy.check(db, m, ch, policy.outreach_purpose(m), now) for ch in policy.CHANNELS}
 
 
 @owner.get("/members/{member_id}/history")
@@ -298,9 +323,13 @@ def owner_opt_out(member_id: int, gym: Gym = Depends(current_gym), db: Session =
 
 @owner.post("/members/{member_id}/left")
 def member_left(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
+    """A member left, or someone new decided not to join. They stay on the list, and can ask again later."""
     m = find(db, Member, member_id, gym)
-    m.status = "left"
-    optout.cancel_queued(db, m.id, "member_left")
+    if m.status == "new":
+        optout.close_renewal(db, m, "declined")
+    else:
+        m.status = "left"
+        optout.cancel_queued(db, m.id, "member_left")
     db.commit()
     return member_view(db, m)
 
@@ -358,7 +387,8 @@ def create_campaign(body: NewCampaign, gym: Gym = Depends(current_gym), db: Sess
     today = policy.local(now, gym).date()
     start = today if body.segment == "expiring" else today - timedelta(days=gym.days_after_expiry)
     end = today - timedelta(days=1) if body.segment == "expired" else today + timedelta(days=gym.days_before_expiry)
-    members = db.scalars(select(Member).where(Member.gym_id == gym.id, Member.expiry_date.between(start, end))
+    who = Member.status == "new" if body.segment == "new" else Member.status != "new"
+    members = db.scalars(select(Member).where(Member.gym_id == gym.id, who, Member.expiry_date.between(start, end))
                          .order_by(Member.expiry_date)).all()
 
     campaign = Campaign(id=new_id(), gym_id=gym.id, name=body.name, channel=body.channel,
@@ -374,7 +404,7 @@ def create_campaign(body: NewCampaign, gym: Gym = Depends(current_gym), db: Sess
             continue
         contacting.append({"member_id": m.id, "name": m.name, "channel": ch, "waiting_for": d.code if d.wait else None})
         if not body.preview:
-            enqueue(db, m, ch, "renewal", campaign_id=campaign.id, not_after=campaign.ends_at)
+            enqueue(db, m, ch, policy.outreach_purpose(m), campaign_id=campaign.id, not_after=campaign.ends_at)
     db.commit()
     return {"campaign_id": None if body.preview else campaign.id, "preview": body.preview,
             "contacting": contacting, "blocked": blocked}
@@ -421,7 +451,7 @@ def contact_one(body: SingleContact, gym: Gym = Depends(current_gym), db: Sessio
     ch, d = pick_channel(db, m, body.channel, now)
     if not d.allowed:
         raise HTTPException(409, {"blocked": d.code})
-    c = enqueue(db, m, ch, "renewal", not_after=now + timedelta(hours=1))
+    c = enqueue(db, m, ch, policy.outreach_purpose(m), not_after=now + timedelta(hours=1))
     db.commit()
     return contact_view(c)
 
@@ -439,18 +469,19 @@ def recent_calls(limit: int = Query(50, ge=1, le=200), gym: Gym = Depends(curren
 def stats(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     rows = db.execute(select(Contact.channel, Contact.status, Contact.outcome).where(Contact.gym_id == gym.id)).all()
     reached = [r for r in rows if r.status not in policy.NOT_COUNTED]
+    people = lambda *which: db.scalar(select(func.count(Member.id)).where(Member.gym_id == gym.id, *which))
     return {
-        "members": db.scalar(select(func.count(Member.id)).where(Member.gym_id == gym.id)),
+        "members": people(Member.status != "new"),
+        "new_people": people(Member.status == "new"),
         "queued": sum(r.status == "queued" for r in rows),
         "calls_made": sum(r.channel == "voice" for r in reached),
         "calls_answered": sum(r.channel == "voice" and r.status == "completed" for r in rows),
         "messages_sent": sum(r.channel == "whatsapp" for r in reached),
         "said_yes": sum(r.outcome in SAID_YES for r in rows),
         "renewed": sum(r.outcome == "renewed" for r in rows),
-        "awaiting_payment": db.scalar(select(func.count(Offer.id)).where(
-            Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))),
-        "on_hold": db.scalar(select(func.count(Member.id)).where(
-            Member.gym_id == gym.id, Member.on_hold_reason.is_not(None))),
+        "joined": sum(r.outcome == "joined" for r in rows),
+        "awaiting_payment": db.scalar(select(func.count()).select_from(unpaid_offers(gym).subquery())),
+        "on_hold": people(Member.on_hold_reason.is_not(None)),
         "opted_out": db.scalar(select(func.count(Suppression.id)).where(Suppression.gym_id == gym.id)),
     }
 
@@ -460,8 +491,7 @@ def needs_attention(gym: Gym = Depends(current_gym), db: Session = Depends(get_d
     held = db.scalars(select(Member).where(Member.gym_id == gym.id, Member.on_hold_reason.is_not(None))).all()
     recent = db.scalars(select(InboundMessage).where(InboundMessage.gym_id == gym.id)
                         .order_by(InboundMessage.id.desc()).limit(50)).all()
-    unpaid = db.execute(select(Offer, Member.name).join(Member, Member.id == Offer.member_id).where(
-        Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None))).all()
+    unpaid = db.execute(unpaid_offers(gym)).all()
     return {"on_hold": [member_view(db, m) for m in held],
             "awaiting_payment": [{"offer_id": o.id, "member_id": o.member_id, "member_name": name,
                                   "offer": o.description, "amount": o.final_price, "accepted_at": o.accepted_at}
@@ -508,13 +538,19 @@ def get_eligible_offers(body: OffersIn, db: Session = Depends(get_db)):
         return {"offers": [], "say": "They opted out. Do not offer anything. Say goodbye."}
     c.reason = body.reason
     offers = offers_for(db, c, body.reason, utcnow())
-    others = [{"offer_id": f"plan-{p.id}", "description": describe(p)} for p in other_plans(db, c.gym_id, offers)]
+    others = other_plans(db, c.member, offers)
+    used_up = c.member.status != "new" and c.member.plan.new_members_only
     db.commit()
-    return {"offers": [{"offer_id": o.id, "description": o.description} for o in offers],
-            "other_plans": others,
-            "say": "Offer the first one. Mention the second only if they refuse the first. Use other_plans only if they "
-                   "ask about another plan or what else there is. Those are full price, with no discount. If a plan is "
-                   "off-peak hours only, say so before they agree."}
+    return {"offers": [{"offer_id": o.id, "description": o.description, "details": explain_offer(o)} for o in offers],
+            "other_plans": [{"offer_id": f"plan-{p.id}", "description": describe(p), "details": explain(p)}
+                            for p in others],
+            "say": ("Their current plan was for new members only, so they can't take it again. " if used_up else "")
+                   + "Offer the first one. Mention the second only if they refuse the first. Use other_plans only if they "
+                   "ask about another plan or what else there is. A plan is at full price unless it says how much is off. "
+                   "If a plan says off-peak hours only or first plan only, tell them before they agree. Use details only "
+                   "when they ask you to explain a plan or what it includes, and add nothing to them. "
+                   + ("There is no bigger discount than this." if body.reason == "price" else
+                      "If they ask for a lower price, call this again with reason price.")}
 
 
 @tools.post("/accept-offer")
@@ -538,12 +574,14 @@ def accept_offer(body: AcceptIn, db: Session = Depends(get_db)):
 def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
     c = current_call(db, body.contact_id)
     m, say = c.member, "Saved. Thank them and end the call."
+    if c.outcome in AGREED and body.outcome in ("declined", "moved_away", "undecided"):
+        return {"ok": True, "say": say}  # the agent logging a finished call; their yes stands
     if body.outcome == "do_not_contact":
         optout.opt_out(db, m, "voice")
         say = "Tell them they won't be contacted again, then end the call."
     elif body.outcome in ("declined", "moved_away"):
         optout.close_renewal(db, m, body.outcome)
-        if body.outcome == "moved_away":
+        if body.outcome == "moved_away" and m.status != "new":
             m.status = "left"
     elif body.outcome == "complaint":
         optout.hold(db, m, f"Complaint on call: {body.reason or 'see transcript'}")
@@ -566,7 +604,7 @@ def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
         if inbound.request_callback(db, m, when) != "ok":
             return {"ok": False, "say": "We can't schedule another call. Tell them they can message or visit the gym."}
         say = f"Confirm we'll call on {day:%d %B}, then end the call."
-    if c.outcome not in ("accepted", "frozen", "trainer_session"):
+    if c.outcome not in AGREED:
         c.outcome = body.outcome
     c.reason = body.reason or c.reason
     db.commit()

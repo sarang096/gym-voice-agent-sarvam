@@ -5,8 +5,8 @@ import dumbbell from "../../assets/photos/dumbbell.webp";
 import { Badge, Button, Card, Confirm, Empty, ErrorBox, Loading, PageTitle, useToast } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { dateTime, money } from "../../lib/format";
-import type { Attention as Data } from "../../lib/types";
+import { dateTime, day, money } from "../../lib/format";
+import type { Attention as Data, Member } from "../../lib/types";
 import { useData } from "../../lib/useData";
 
 function Section({ icon, title, count, hint, children }: { icon: ReactNode; title: string; count: number; hint: string; children: ReactNode }) {
@@ -53,7 +53,7 @@ export default function Attention() {
 
       <div className="space-y-5">
         {d.awaiting_payment.length > 0 && (
-          <Section icon={<CircleDollarSign className="size-5" />} title="Waiting for payment" count={d.awaiting_payment.length} hint="They said yes on a call. Mark it paid once the money is in, and their plan is extended.">
+          <Section icon={<CircleDollarSign className="size-5" />} title="Waiting for payment" count={d.awaiting_payment.length} hint="They said yes on a call. Mark it paid once the money is in, and their new plan starts.">
             <ul className="divide-y divide-line border-t border-line">
               {d.awaiting_payment.map((o) => (
                 <li key={o.offer_id} className="flex flex-wrap items-center gap-4 px-6 py-4">
@@ -140,15 +140,15 @@ export default function Attention() {
           onClose={() => setPaying(null)}
           onConfirm={async () => {
             try {
-              await api(`/offers/${paying.offer_id}/mark-paid`, "POST");
-              toast(`${paying.member_name}'s plan is extended`);
+              const m = await api<Member>(`/offers/${paying.offer_id}/mark-paid`, "POST");
+              toast(`${m.name} is paid up until ${day(m.expiry_date)}`);
               data.reload();
             } catch (e) {
               toast((e as Error).message, false);
             }
           }}
         >
-          {paying.member_name}'s plan becomes “{paying.offer}”, and their end date moves forward. Only do this once the gym has the money.
+          {paying.member_name}'s plan becomes “{paying.offer}”, and its end date is worked out for you. Only do this once the gym has the money.
         </Confirm>
       )}
     </>

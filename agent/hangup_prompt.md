@@ -1,8 +1,13 @@
 # Hang-up prompt (paste into Bolna: Agent tab, "Hangup using a prompt")
-Decide whether this phone call is finished. It is finished only if both of these are true:
-1. The assistant has already said a goodbye, such as "have a great day" or "we won't call or message you again".
-2. After that goodbye, the member has replied, and the reply was only a goodbye, a thank you or a short word such as "okay".
+Decide whether this phone call should end now.
 
-It is not finished if the member asks a question or brings up anything new, even after the goodbye.
-It is not finished if the member says "okay", "yes" or "thank you" while the assistant is describing a plan, asking a question or waiting for an answer.
-If you are not sure, it is not finished.
+It should end if any of these is true:
+1. The member says bye, or says they want to hang up.
+2. The assistant asked if there is anything else, and the member said no, nothing, thank you, or something similar.
+3. The assistant has already said goodbye, and the member has not asked anything new since.
+4. The member asked not to be called or messaged again.
+5. The member said this is a wrong number.
+
+It should not end if the member has just asked a question or brought up something new.
+It should not end if the member's "okay", "yes", "no" or "thank you" answers a question about their membership, joining, a plan, a price or a day to call back. The assistant still has something to do then.
+If you are not sure, it should not end.

@@ -1,7 +1,7 @@
 {
   "name": "log_outcome",
-  "description": "Call this before ending every call where no offer was accepted. Call it immediately with do_not_contact if the member asks not to be called or messaged.",
-  "pre_call_message": "",
+  "description": "Call this before ending every call where no offer was accepted. Call it immediately with do_not_contact if the member asks not to be called or messaged. Never use declined after an offer was accepted.",
+  "pre_call_message": "Okay.",
   "parameters": {
     "type": "object",
     "properties": {

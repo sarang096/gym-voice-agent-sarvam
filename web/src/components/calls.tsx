@@ -70,7 +70,8 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
   const [open, setOpen] = useState(false);
   const live = isLive(c);
   const followUp = c.purpose === "follow_up";
-  const detail = [showMember && followUp && "Follow-up after a call", c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
+  const joining = c.purpose === "joining";
+  const detail = [showMember && (followUp ? "Follow-up after a call" : joining && "About joining"), c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
   const Icon = c.channel === "voice" ? Phone : MessageCircle;
 
   return (
@@ -85,7 +86,7 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
               {c.member_name}
             </Link>
           ) : (
-            <span className="font-medium">{c.purpose === "requested_callback" ? "Callback they asked for" : followUp ? "Follow-up after a call" : "Renewal call"}</span>
+            <span className="font-medium">{c.purpose === "requested_callback" ? "Callback they asked for" : followUp ? "Follow-up after a call" : joining ? "Call about joining" : "Renewal call"}</span>
           )}
           <p className="truncate text-xs text-muted">
             {dateTime(c.sent_at ?? c.created_at, me!.gym!.timezone)}

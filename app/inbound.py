@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 from . import optout, policy
 from .channels.registry import get_channel
 from .dispatcher import enqueue
-from .models import Contact, InboundMessage, Member, Plan, utcnow
-from .offers import describe
+from .models import Contact, InboundMessage, Member, utcnow
+from .offers import describe, plans_for
 
 log = logging.getLogger("inbound")
 
@@ -75,10 +75,9 @@ def respond(db: Session, member: Member, channel: str, text: str) -> str | None:
                 "Send STOP to opt out completely.")
     if command == "START":
         optout.set_consent(db, member, channel, True, channel)
-        return "You're subscribed to renewal reminders. Send STOP at any time to opt out."
+        return f"You're subscribed to messages from {member.gym.name}. Send STOP at any time to opt out."
     if command == "OFFERS":
-        plans = db.scalars(select(Plan).where(Plan.gym_id == member.gym_id).order_by(Plan.price)).all()
-        return "Our plans:\n" + "\n".join(f"- {describe(p)}" for p in plans) \
+        return "Our plans:\n" + "\n".join(f"- {describe(p)}" for p in plans_for(db, member)) \
             + "\n\nSend CALL ME to talk it through."
     if command in ("CALL ME", "CALLME"):
         if request_callback(db, member) != "ok":

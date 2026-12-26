@@ -16,6 +16,11 @@ export const daysUntil = (date: string, timeZone: string) =>
 export const dueText = (days: number) =>
   days === 0 ? "ends today" : days > 0 ? `in ${days} day${days === 1 ? "" : "s"}` : `${-days} day${days === -1 ? "" : "s"} ago`;
 
+/** For someone who wants to join: when they asked, from the days until their date. */
+export const agoText = (days: number) => (days >= 0 ? "today" : days === -1 ? "yesterday" : `${-days} days ago`);
+
+export const addDays = (date: string, days: number) => new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10);
+
 export const money = (n: number) => `₹${n.toLocaleString("en-IN")}`;
 
 export const hour = (h: number) => `${h % 12 || 12} ${h < 12 || h === 24 ? "am" : "pm"}`;
@@ -51,6 +56,7 @@ export const OUTCOME: Record<string, [string, Tone]> = {
   frozen: ["Froze membership", "good"],
   trainer_session: ["Wants a trainer session", "good"],
   renewed: ["Paid and renewed", "accent"],
+  joined: ["Paid and joined", "accent"],
   declined: ["Declined", "muted"],
   moved_away: ["Moved away", "muted"],
   callback: ["Asked for a callback", "info"],
@@ -69,8 +75,13 @@ const WHY: Record<string, string> = {
   renewal_already_settled: "This renewal is already settled",
   not_due_yet: "Plan isn't ending soon",
   service_over: "Plan ended too long ago",
+  already_joined: "Already a member",
+  not_a_member_yet: "Not a member yet",
+  already_answered: "Already gave an answer",
+  asked_too_long_ago: "Asked too long ago",
+  calls_only: "People who want to join only get phone calls",
   max_attempts_reached: "Already tried the maximum times",
-  max_callbacks_reached: "No callbacks left for this renewal",
+  max_callbacks_reached: "No callbacks left this time",
   contacted_recently: "Contacted recently",
   outside_contact_hours: "Outside calling hours",
   outbound_disabled: "All sending is switched off",

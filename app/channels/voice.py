@@ -14,6 +14,7 @@ class BolnaVoice:
     def send_outreach(self, member: Member, contact: Contact) -> str:
         if not (settings.bolna_api_key and settings.bolna_agent_id):
             raise Rejected("BOLNA_API_KEY or BOLNA_AGENT_ID is missing")
+        new = member.status == "new"  # no plan yet, and the prompt knows what "none" means
         body = {
             "agent_id": settings.bolna_agent_id,
             "recipient_phone_number": member.phone,
@@ -23,8 +24,8 @@ class BolnaVoice:
                 "contact_id": contact.id,
                 "gym_name": member.gym.name,
                 "member_name": member.name,
-                "plan_name": member.plan.name,
-                "expiry_date": f"{member.expiry_date:%d %B %Y}",
+                "plan_name": "none" if new else member.plan.name,
+                "expiry_date": "none" if new else f"{member.expiry_date:%d %B %Y}",
                 "visits_last_30_days": str(member.visits_last_30_days),
                 "language": member.language,
                 "call_purpose": contact.purpose,

@@ -1,8 +1,9 @@
-# Comeback: renewal calls for gyms
+# Comeback: renewal and joining calls for gyms
 
 Many gyms on one platform. Each gym owner signs in with email and password (Supabase Auth), and sees only
-their own gym. The agent reaches members on two channels: phone calls (Bolna) and WhatsApp. Every outbound
-contact goes through `app/policy.py`, and there is no way to force one past it.
+their own gym. The agent calls members whose plan is ending, and people who asked about joining. It has two
+channels: phone calls (Bolna) and WhatsApp. Every outbound contact goes through `app/policy.py`, and there is
+no way to force one past it.
 
 ## Run it on your laptop
 
@@ -18,8 +19,8 @@ instead of sending. Before turning it off, add only people who agreed to be cont
 To work on the website with instant reload, keep the API running and also run `npm run dev` in `web/`, then
 open http://localhost:5173. It passes `/api` calls to port 8000.
 
-A new owner signs up, then `POST /api/gym` creates their gym with five starter plans.
-`POST /api/gym/sample-members` fills an empty gym with made-up members to try things out.
+A new owner signs up, then `POST /api/gym` creates their gym with six starter plans, one of them only for new
+members. `POST /api/gym/sample-members` fills an empty gym with made-up people to try things out.
 
 Or run the production setup locally with Docker: `docker compose up --build`
 
@@ -51,8 +52,8 @@ React, Vite and Tailwind, in `web/`. FastAPI serves the built files, so there is
 | `/` | The landing page, with a sample call and a dashboard preview (both labelled as samples) |
 | `/signup`, `/login`, `/forgot-password` | Sign-in through Supabase |
 | `/onboarding` | Name the gym, then start with sample members or an empty gym |
-| `/app` | Today at a glance: what needs the owner, the renewal funnel, who is due, the latest calls |
-| `/app/members` | Search and filter members; open one to call now, record a desk renewal, or change consent |
+| `/app` | Today at a glance: what needs the owner, how far calls get, who is due, the latest calls |
+| `/app/members` | Members, and people who want to join; open one to call now, record what happened at the desk, or change consent |
 | `/app/campaigns` | Preview who will and won't be contacted (and why), start, watch it run, stop it |
 | `/app/calls` | Every call and message with its transcript, updating by itself |
 | `/app/attention` | Payments to confirm, members on hold, and what members wrote |
@@ -74,6 +75,21 @@ Another gym's member, campaign or offer answers 404, exactly like one that doesn
 - The migration turns on Row Level Security for every table, so nothing is readable through Supabase's
   public API with the anon key. Only this backend, which owns the tables, can read them.
 
+## People who want to join
+
+Someone who asked about joining goes on the same list as the members, with the status `new`: "Wants to join" on the
+Members page, or `POST /api/members` with `"status": "new"`. Their `plan_id` is the plan to offer first, and their
+`expiry_date` is the day they asked. So the rules below work for them too: calls stop 7 days after they asked or
+after three tries, and a no settles it until they ask again.
+
+- Mark a plan as only for new members (`new_members_only`) and only these people are offered it. Members never hear
+  of it, on calls or in an OFFERS reply. Nobody can renew it: after it, the agent offers the regular plan closest in length.
+- They become a member when their plan is marked as paid, or when the owner records that they joined at the desk
+  (`PATCH /api/members/{id}` with `"status": "active"`, the plan and its end date).
+- A campaign for them is `"segment": "new"`. Their calls have the purpose `joining`, and the agent gets `none` as
+  their current plan, which the prompt explains.
+- They are only phoned, because the approved WhatsApp template is about a renewal date. The message after a call does go out.
+
 ## The rules
 
 Each gym sets its own on its Settings page (`PATCH /api/gym`). A new gym starts with these:
@@ -82,7 +98,7 @@ Each gym sets its own on its Settings page (`PATCH /api/gym`). A new gym starts 
 |---|---|---|
 | Hours, in the gym's timezone | 10:00 to 19:00, Asia/Kolkata | `call_start_hour`, `call_end_hour`, `timezone` |
 | Days | Monday to Saturday | `allowed_weekdays` (0 is Monday) |
-| Only near the renewal date | 7 days before to 7 days after | `days_before_expiry`, `days_after_expiry` |
+| Only near the renewal date (for someone new: the day they asked) | 7 days before to 7 days after | `days_before_expiry`, `days_after_expiry` |
 | Gap between contacts, all channels together | 48 hours | `min_gap_hours` |
 | Contacts per renewal, all channels together | 3 | `max_attempts` |
 | Calls the member asked for | 2 per renewal | `max_callbacks` |
@@ -111,13 +127,20 @@ Something like "don't call me now, call tomorrow" in a message pauses the member
 3. Set the webhook to `https://YOUR-BACKEND/webhooks/bolna` with a custom header
    `X-Webhook-Secret: <BOLNA_WEBHOOK_SECRET>`.
 4. Set the model's temperature to 0.3, because a higher one makes it invent offers. Set the total call timeout to
-   300 seconds. Turn on "Hangup using a prompt", paste in `agent/hangup_prompt.md`, and allow interruption of the
-   final message. Without a hang-up prompt the agent can't end a call itself.
+   300 seconds, and the words needed to interrupt to 1. Turn on "Hangup using a prompt", paste in
+   `agent/hangup_prompt.md`, and don't allow interruption of the final message. Without a hang-up prompt the agent
+   can't end a call itself. Keep the agent to English: with Hindi switched on as well, one Hindi word makes Bolna
+   change to another voice and an older copy of the prompt in the middle of a call.
 5. Fill the `BOLNA_` values in `.env`. Leave Bolna's own auto-retry off, because it would skip these rules.
 
 The agent is told to offer the plans your rules pick, and to read out the other plans at full price only when asked.
 A plan marked off-peak is always described as "off-peak hours only". Put the hours in the plan's name, for example
-"Off-peak Monthly (11 AM to 4 PM)", so the agent can say them.
+"Off-peak Monthly (11 AM to 4 PM)", or in its description, so the agent can say them.
+
+Each plan has a description on the Plans page (`description` in `/api/plans`, up to 600 characters). When a member asks
+the agent to explain a plan, `get_eligible_offers` gives it that text as `details`, with the off-peak limit and the
+price per month added, and the agent is told to add nothing. A new gym starts with example descriptions
+(`app/gyms.py`). Check them against the real gym, because the agent tells members what they say.
 
 Your backend needs a public HTTPS URL. While developing, use a tunnel such as ngrok.
 `python scripts/check_bolna_tools.py` checks the agent's function settings without placing a call.
@@ -169,7 +192,8 @@ missing, Supabase isn't set, or the database isn't Postgres. `/docs` is switched
 ## Payments
 
 A "yes" on a call does not extend the plan. It appears under `awaiting_payment` in `GET /api/needs-attention`.
-Once the gym has the money, call `POST /api/offers/{offer_id}/mark-paid`. For renewals made at the desk without a
+Once the gym has the money, call `POST /api/offers/{offer_id}/mark-paid`. That also turns someone new into a member.
+For renewals made at the desk without a
 call, `PATCH /api/members/{id}` with the new `expiry_date`, or the member will keep getting reminders.
 
 ## Add another channel

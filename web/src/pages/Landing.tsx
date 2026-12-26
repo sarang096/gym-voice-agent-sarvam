@@ -126,7 +126,11 @@ const RULES = [
 const FAQ = [
   [
     "Will it call people who never agreed?",
-    "No. It only calls members you've marked as agreeing to calls, only inside your calling hours, and at most three times per renewal.",
+    "No. It only calls people you've marked as agreeing to calls, only inside your calling hours, and at most three times per renewal.",
+  ],
+  [
+    "Can it call people who haven't joined yet?",
+    "Yes, if they asked you about joining and agreed to a call. It offers them your plan for new members, and they become a member once you mark it paid.",
   ],
   [
     "What does the agent actually say?",
@@ -361,10 +365,10 @@ function DashboardPreview() {
           <div className="rounded-2xl border border-line bg-ink p-4 sm:p-6">
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               {[
-                ["Members", "248", "31 ending this week"],
+                ["Members", "248", "and 9 who want to join"],
                 ["Calls made", "64", "41 answered"],
                 ["Said yes", "19", "to an offer"],
-                ["Renewed", "12", "7 waiting for payment"],
+                ["Paid", "12", "9 renewed · 3 joined"],
               ].map(([label, value, sub]) => (
                 <div key={label} className="spotlight rounded-2xl border border-line bg-panel p-4">
                   <p className="text-xs text-muted sm:text-sm">{label}</p>
@@ -375,14 +379,14 @@ function DashboardPreview() {
             </div>
             <div className="mt-3 grid gap-3 lg:grid-cols-[1fr_1.2fr]">
               <div className="rounded-2xl border border-line bg-panel p-5">
-                <p className="text-sm font-semibold">Renewal funnel</p>
+                <p className="text-sm font-semibold">From call to payment</p>
                 <div className="mt-5">
                   <Funnel
                     steps={[
                       { label: "Calls made", value: 64 },
                       { label: "Answered", value: 41 },
                       { label: "Said yes", value: 19 },
-                      { label: "Paid and renewed", value: 12 },
+                      { label: "Paid", value: 12 },
                     ]}
                   />
                 </div>

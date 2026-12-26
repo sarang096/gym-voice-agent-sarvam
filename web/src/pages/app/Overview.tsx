@@ -7,7 +7,7 @@ import { Funnel } from "../../components/charts";
 import { Badge, Button, buttonClass, Card, Empty, ErrorBox, Loading, Stat, useToast } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { day, daysUntil, dueText, hour, isCallingTime, WEEKDAYS } from "../../lib/format";
+import { agoText, day, daysUntil, dueText, hour, isCallingTime, WEEKDAYS } from "../../lib/format";
 import type { Contact, Member, Stats } from "../../lib/types";
 import { useData } from "../../lib/useData";
 
@@ -96,7 +96,9 @@ export default function Overview() {
   if (!stats.data) return <Loading />;
   const s = stats.data;
 
-  if (s.members === 0)
+  const newPeople = s.new_people ?? 0;
+  const joined = s.joined ?? 0;
+  if (s.members + newPeople === 0)
     return (
       <>
         {header}
@@ -104,9 +106,9 @@ export default function Overview() {
       </>
     );
 
-  const ending = (members.data ?? [])
+  const due = (members.data ?? [])
     .map((m) => ({ m, days: daysUntil(m.expiry_date, gym.timezone) }))
-    .filter(({ m, days }) => m.status === "active" && !m.opted_out && !m.settled && days >= -gym.days_after_expiry && days <= gym.days_before_expiry)
+    .filter(({ m, days }) => m.status !== "left" && !m.opted_out && !m.settled && days >= -gym.days_after_expiry && days <= gym.days_before_expiry)
     .sort((a, b) => a.days - b.days);
   const needs = s.on_hold + s.awaiting_payment;
 
@@ -137,21 +139,21 @@ export default function Overview() {
       )}
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Stat label="Members" value={s.members.toLocaleString("en-IN")} sub={`${ending.length} due for a call`} icon={<Users className="size-4.5" />} to="/app/members" />
+        <Stat label="Members" value={s.members.toLocaleString("en-IN")} sub={newPeople ? `and ${newPeople} who ${newPeople === 1 ? "wants" : "want"} to join` : `${due.length} due for a call`} icon={<Users className="size-4.5" />} to="/app/members" />
         <Stat label="Calls made" value={s.calls_made} sub={`${s.calls_answered} answered`} icon={<PhoneCall className="size-4.5" />} to="/app/calls" />
         <Stat label="Said yes" value={s.said_yes} sub="to an offer on a call" icon={<ThumbsUp className="size-4.5" />} />
         <Stat
-          label="Renewed"
-          value={s.renewed}
-          sub={s.awaiting_payment ? `${s.awaiting_payment} waiting for payment` : "paid and extended"}
+          label="Paid"
+          value={s.renewed + joined}
+          sub={joined ? `${s.renewed} renewed · ${joined} joined` : s.awaiting_payment ? `${s.awaiting_payment} waiting for payment` : "renewed or joined"}
           icon={<CircleDollarSign className="size-4.5" />}
-          lit={s.renewed > 0}
+          lit={s.renewed + joined > 0}
         />
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_1.15fr]">
         <Card className="p-6">
-          <h2 className="font-semibold">Renewal funnel</h2>
+          <h2 className="font-semibold">From call to payment</h2>
           <p className="mt-1 text-xs text-muted">Every phone call so far, and how far it got.</p>
           <div className="mt-7">
             <Funnel
@@ -159,7 +161,7 @@ export default function Overview() {
                 { label: "Calls made", value: s.calls_made },
                 { label: "Answered", value: s.calls_answered },
                 { label: "Said yes", value: s.said_yes },
-                { label: "Paid and renewed", value: s.renewed },
+                { label: "Paid", value: s.renewed + joined },
               ]}
             />
           </div>
@@ -170,29 +172,31 @@ export default function Overview() {
           <div className="flex items-center justify-between px-6 pt-6">
             <div>
               <h2 className="font-semibold">Due for a call</h2>
-              <p className="mt-1 text-xs text-muted">
-                Plans ending within {gym.days_before_expiry} days, or ended in the last {gym.days_after_expiry}.
-              </p>
+              <p className="mt-1 text-xs text-muted">Plans that end soon or just ended, and people who want to join.</p>
             </div>
             <Link to="/app/members" className="shrink-0 text-sm whitespace-nowrap text-muted hover:text-accent">
               All members
             </Link>
           </div>
-          {ending.length ? (
+          {due.length ? (
             <ul className="mt-3 divide-y divide-line">
-              {ending.slice(0, 6).map(({ m, days }) => (
+              {due.slice(0, 6).map(({ m, days }) => (
                 <li key={m.id}>
                   <Link to={`/app/members/${m.id}`} className="flex items-center justify-between gap-3 px-6 py-3 transition-colors hover:bg-raised/60">
                     <span className="min-w-0">
                       <span className="block truncate font-medium">{m.name}</span>
                       <span className="text-xs text-muted">
-                        {m.plan} · {day(m.expiry_date)}
+                        {m.status === "new" ? `Wants to join · ${m.plan}` : `${m.plan} · ${day(m.expiry_date)}`}
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
                       {m.on_hold && <Badge tone="warn">On hold</Badge>}
                       {!m.consent_voice && <Badge>No call consent</Badge>}
-                      <Badge tone={days < 0 ? "bad" : days <= 2 ? "warn" : "muted"}>{dueText(days)}</Badge>
+                      {m.status === "new" ? (
+                        <Badge tone="accent">asked {agoText(days)}</Badge>
+                      ) : (
+                        <Badge tone={days < 0 ? "bad" : days <= 2 ? "warn" : "muted"}>{dueText(days)}</Badge>
+                      )}
                     </span>
                   </Link>
                 </li>
