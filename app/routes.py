@@ -1,5 +1,6 @@
 import json
 import logging
+from collections import Counter
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from . import calls, gyms, inbound, optout, policy, security
 from .config import settings
-from .dispatcher import enqueue
+from .dispatcher import LIVE, enqueue
 from .models import (Campaign, Contact, Gym, GymUser, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
                      locked, new_id, utcnow)
 from .offers import accept, describe, explain, explain_offer, mark_paid, offer_for_plan, offers_for, other_plans
@@ -391,8 +392,10 @@ def create_campaign(body: NewCampaign, gym: Gym = Depends(current_gym), db: Sess
     members = db.scalars(select(Member).where(Member.gym_id == gym.id, who, Member.expiry_date.between(start, end))
                          .order_by(Member.expiry_date)).all()
 
-    campaign = Campaign(id=new_id(), gym_id=gym.id, name=body.name, channel=body.channel,
-                        ends_at=now + timedelta(days=body.runs_for_days))
+    ends_at = now
+    for _ in range(body.runs_for_days):  # days the gym is closed don't count
+        ends_at = policy.next_calling_day(gym, ends_at)
+    campaign = Campaign(id=new_id(), gym_id=gym.id, name=body.name, channel=body.channel, ends_at=ends_at)
     if not body.preview:
         db.add(campaign)
         db.flush()
@@ -410,14 +413,21 @@ def create_campaign(body: NewCampaign, gym: Gym = Depends(current_gym), db: Sess
             "contacting": contacting, "blocked": blocked}
 
 
+def by_person(rows) -> list:
+    """Someone who missed a call has a row for every try. Their latest one says where they stand."""
+    return list({r.member_id: r for r in rows}.values())
+
+
 @owner.get("/campaigns")
 def list_campaigns(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     out = []
     for c in db.scalars(select(Campaign).where(Campaign.gym_id == gym.id).order_by(Campaign.created_at.desc()).limit(50)):
-        rows = db.execute(select(Contact.status, Contact.outcome).where(Contact.campaign_id == c.id)).all()
+        rows = by_person(db.execute(select(Contact.member_id, Contact.channel, Contact.status, Contact.outcome)
+                                    .where(Contact.campaign_id == c.id).order_by(Contact.created_at)))
         out.append({"id": c.id, "name": c.name, "channel": c.channel, "created_at": c.created_at,
                     "ends_at": c.ends_at, "total": len(rows),
                     "queued": sum(r.status == "queued" for r in rows),
+                    "live": sum(r.channel == "voice" and r.status in LIVE for r in rows),
                     "completed": sum(r.status == "completed" for r in rows),
                     "said_yes": sum(r.outcome in SAID_YES for r in rows)})
     return out
@@ -428,16 +438,20 @@ def campaign_status(campaign_id: str, gym: Gym = Depends(current_gym), db: Sessi
     c = find(db, Campaign, campaign_id, gym)
     pairs = db.execute(select(Contact, Member.name).join(Member, Member.id == Contact.member_id)
                        .where(Contact.campaign_id == c.id).order_by(Contact.created_at)).all()
-    rows = [r for r, _ in pairs]
+    names = {r.member_id: name for r, name in pairs}
+    tries = Counter(r.member_id for r, _ in pairs if r.status not in policy.NOT_COUNTED)
+    rows = by_person(r for r, _ in pairs)
     count = lambda field: {v: sum(getattr(r, field) == v for r in rows) for v in {getattr(r, field) for r in rows} if v}
     return {"name": c.name, "channel": c.channel, "created_at": c.created_at, "ends_at": c.ends_at,
             "status": count("status"), "outcomes": count("outcome"),
-            "contacts": [{**contact_view(r), "member_name": name} for r, name in pairs]}
+            "contacts": [{**contact_view(r), "member_name": names[r.member_id], "tries": tries[r.member_id]} for r in rows]}
 
 
 @owner.post("/campaigns/{campaign_id}/stop")
 def stop_campaign(campaign_id: str, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
-    find(db, Campaign, campaign_id, gym)
+    c, now = find(db, Campaign, campaign_id, gym), utcnow()
+    db.refresh(c, with_for_update=True)
+    c.ends_at = min(c.ends_at, now)  # so a call that is ringing right now isn't made again tomorrow
     n = db.execute(update(Contact).where(Contact.campaign_id == campaign_id, Contact.status == "queued")
                    .values(status="skipped", note="campaign_stopped")).rowcount
     db.commit()

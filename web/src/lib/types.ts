@@ -47,6 +47,7 @@ export type Contact = {
   reason: string | null;
   outcome: string | null;
   transcript: string | null;
+  tries?: number; // only on a campaign's page: calls this person has had from it
 };
 
 export type Plan = {
@@ -70,6 +71,7 @@ export type Campaign = {
   ends_at: string;
   total: number;
   queued: number;
+  live?: number;
   completed: number;
   said_yes: number;
 };

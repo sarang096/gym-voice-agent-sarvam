@@ -64,7 +64,7 @@ def _claim(db: Session, contact_id: str, now: datetime) -> Contact | None:
                 c.status, c.sent_at, c.note = "sending", now, None
                 c.for_expiry = member.expiry_date
             elif d.wait:
-                c.note = d.code
+                c.note, c.not_before = d.code, d.until or c.not_before
             else:
                 c.status, c.note = "skipped", d.code
         db.commit()

@@ -24,6 +24,7 @@ class Decision:
     allowed: bool
     code: str = "ok"
     wait: bool = False  # True: fine later, so keep it queued
+    until: datetime | None = None  # with wait: when to look at it again, if that is known
 
 
 def local(now: datetime, gym: Gym) -> datetime:
@@ -33,6 +34,16 @@ def local(now: datetime, gym: Gym) -> datetime:
 def in_contact_hours(gym: Gym, now: datetime) -> bool:
     t = local(now, gym)
     return t.weekday() in gym.weekdays and gym.call_start_hour <= t.hour < gym.call_end_hour
+
+
+def next_calling_day(gym: Gym, at: datetime) -> datetime:
+    """The same time of day, on the next day this gym makes calls. In UTC, like every time in the database."""
+    t = local(at, gym)
+    for _ in range(7):
+        t += timedelta(days=1)
+        if t.weekday() in gym.weekdays:
+            break
+    return t.astimezone(UTC).replace(tzinfo=None)
 
 
 def is_suppressed(db: Session, gym_id: int, phone: str) -> bool:
@@ -52,7 +63,7 @@ def _reached(db: Session, member: Member, **filters):
 
 
 def check(db: Session, member: Member, channel: str, purpose: str, now: datetime) -> Decision:
-    no = lambda code, wait=False: Decision(False, code, wait)
+    no = lambda code, wait=False, until=None: Decision(False, code, wait, until)
     gym = member.gym
     today = local(now, gym).date()
     new = member.status == "new"  # they asked about joining, on the day in expiry_date
@@ -90,22 +101,31 @@ def check(db: Session, member: Member, channel: str, purpose: str, now: datetime
             return no("asked_too_long_ago" if new else "service_over")
 
     # 3. Frequency, counted across all channels together
+    missed = None  # their last call that nobody picked up, if it was today
     if purpose in ("renewal", "joining"):
         attempts = db.scalar(select(func.count()).select_from(
             _reached(db, member, for_expiry=member.expiry_date, purpose=purpose).subquery()))
         if attempts >= gym.max_attempts:
             return no("max_attempts_reached")
-        last = db.scalar(select(func.max(Contact.sent_at)).where(
-            Contact.member_id == member.id, Contact.status.not_in(NOT_COUNTED)))
-        if last and now - last < timedelta(hours=gym.min_gap_hours):
+        last = lambda which: db.scalar(select(func.max(Contact.sent_at)).where(
+            Contact.member_id == member.id, Contact.status.not_in(NOT_COUNTED), which))
+        gap = timedelta(hours=gym.min_gap_hours)
+        reached = last(Contact.status != "no_answer")
+        if reached and now - reached < gap:
             return no("contacted_recently")
+        # A call they missed is no contact: they can be called again the next day, but not twice in one day
+        missed = last(Contact.status == "no_answer")
+        if missed and (now - missed >= gap or local(missed, gym).date() != today):
+            missed = None
     elif purpose == "requested_callback":
         callbacks = db.scalar(select(func.count()).select_from(
             _reached(db, member, for_expiry=member.expiry_date, purpose="requested_callback").subquery()))
         if callbacks >= gym.max_callbacks:
             return no("max_callbacks_reached")
 
-    # 4. Time of day comes last, so "wait" only ever means everything else is fine
+    # 4. Time comes last, so "wait" only ever means everything else is fine
+    if missed:
+        return no("called_today", wait=True, until=next_calling_day(gym, missed))
     if not in_contact_hours(gym, now):
         return no("outside_contact_hours", wait=True)
     return Decision(True)

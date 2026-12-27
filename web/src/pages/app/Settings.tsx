@@ -21,8 +21,8 @@ function Block({ title, hint, children }: { title: string; hint: string; childre
 const NUMBERS: [keyof Gym, string, string, number, number][] = [
   ["days_before_expiry", "Start calling, days before the plan ends", "Nobody is called earlier than this.", 0, 60],
   ["days_after_expiry", "Keep trying, days after it ended", "After this, it's a win-back, not a renewal. For someone new, it counts from the day they asked to join.", 0, 60],
-  ["min_gap_hours", "Hours between two contacts", "Calls and WhatsApp count together.", 0, 720],
-  ["max_attempts", "Most tries per renewal", "Then it stops, whatever the result.", 1, 10],
+  ["min_gap_hours", "Hours between two contacts", "After a call they answered, or a WhatsApp message. A missed call can be made again the next day.", 0, 720],
+  ["max_attempts", "Most tries per renewal", "Missed calls count too. Then it stops, whatever the result.", 1, 10],
   ["max_callbacks", "Callbacks a member can ask for", "Per renewal, when they say “call me later”.", 0, 10],
 ];
 

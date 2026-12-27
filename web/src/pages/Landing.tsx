@@ -118,7 +118,7 @@ const FEATURES = [
 
 const RULES = [
   { big: "10–7", title: "Your calling hours", text: "Set per gym, in your own timezone. Nothing goes out after hours." },
-  { big: "48h", title: "Between contacts", text: "Calls and messages count together, so nobody gets chased." },
+  { big: "48h", title: "Between contacts", text: "Once they've answered. A missed call is made again the next day, never twice in a day." },
   { big: "3", title: "Tries per renewal", text: "Then it stops, whatever happened on those calls." },
   { big: "0", title: "Calls after a no", text: "Stop, unsubscribe or “call mat karo” blocks every channel at once." },
 ];

@@ -54,8 +54,9 @@ export default function Campaigns() {
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {list.data.map((c) => {
-            const running = c.queued > 0 && utc(c.ends_at) > new Date();
-            const done = c.total - c.queued;
+            const live = c.live ?? 0;
+            const running = live > 0 || (c.queued > 0 && utc(c.ends_at) > new Date());
+            const done = c.total - c.queued - live;
             const Icon = CHANNELS[c.channel as keyof typeof CHANNELS]?.icon ?? Phone;
             return (
               <Link key={c.id} to={`/app/campaigns/${c.id}`} className="spotlight group block rounded-2xl border border-line bg-panel p-6 transition-transform hover:-translate-y-0.5">
@@ -102,7 +103,16 @@ export default function Campaigns() {
   );
 }
 
+/** What the number of days means, for the way they are contacted and this gym's own limit. */
+function daysHint(days: number, channel: string, maxTries: number) {
+  if (channel === "whatsapp") return "Each person gets one message. Anyone still waiting after this is skipped.";
+  if (days === 1) return "Everyone is called once. Anyone who doesn't pick up isn't called again.";
+  const limit = days > maxTries ? ` Your limit is ${maxTries} ${maxTries === 1 ? "try" : "tries"} per person, which you can change in Settings.` : "";
+  return `Anyone who doesn't pick up is called again at the same time the next day you're open.${limit}`;
+}
+
 function NewCampaign({ onClose }: { onClose: () => void }) {
+  const { me } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
   const today = new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short" });
@@ -175,7 +185,7 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
               ))}
             </div>
           </fieldset>
-          <Field label="Keep trying for" hint="Anyone not reached by then is skipped.">
+          <Field label="Keep trying for" hint={daysHint(form.runs_for_days, form.channel, me!.gym!.max_attempts)}>
             <select className="field" value={form.runs_for_days} onChange={(e) => setForm({ ...form, runs_for_days: Number(e.target.value) })}>
               {[1, 2, 3, 5, 7, 14].map((d) => (
                 <option key={d} value={d}>
@@ -282,6 +292,9 @@ export function CampaignPage() {
   const total = d.contacts.length;
   const waiting = d.status.queued ?? 0;
   const live = d.contacts.filter(isLive).length;
+  const active = waiting + live > 0 && utc(d.ends_at) > new Date();
+  const due = Math.min(...d.contacts.filter((c) => c.status === "queued").map((c) => (c.not_before ? utc(c.not_before).getTime() : 0)));
+  const nextCall = waiting > 0 && due > Date.now() ? `next one ${dateTime(new Date(due).toISOString(), tz)}` : null;
   const yes = YES.reduce((n, o) => n + (d.outcomes[o] ?? 0), 0);
   const outcomes = Object.entries(d.outcomes)
     .sort((a, b) => b[1] - a[1])
@@ -295,20 +308,20 @@ export function CampaignPage() {
       <PageTitle
         title={d.name}
         action={
-          waiting > 0 && (
+          active && (
             <Button variant="danger" onClick={() => setStopping(true)}>
               <Square className="size-4" /> Stop campaign
             </Button>
           )
         }
       >
-        {CHANNELS[d.channel as keyof typeof CHANNELS]?.label ?? d.channel} · started {dateTime(d.created_at, tz)} · keeps trying until{" "}
-        {dateTime(d.ends_at, tz)}
+        {CHANNELS[d.channel as keyof typeof CHANNELS]?.label ?? d.channel} · started {dateTime(d.created_at, tz)} ·{" "}
+        {active ? `keeps trying until ${dateTime(d.ends_at, tz)}` : "finished"}
       </PageTitle>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Stat label="People" value={total} />
-        <Stat label="Still waiting" value={waiting} sub={waiting ? "goes out as lines and hours allow" : "nobody left in the queue"} />
+        <Stat label="Still waiting" value={waiting} sub={nextCall ?? (waiting ? "goes out as lines and hours allow" : "nobody left in the queue")} />
         <Stat label="On the line now" value={live} lit={live > 0} />
         <Stat label="Said yes" value={yes} lit={yes > 0} />
       </div>
@@ -346,7 +359,7 @@ export function CampaignPage() {
             }
           }}
         >
-          Anyone still waiting won't be contacted by this campaign. Calls already on the line finish normally.
+          Anyone still waiting won't be contacted by this campaign, and missed calls aren't made again. Calls already on the line finish normally.
         </Confirm>
       )}
     </div>

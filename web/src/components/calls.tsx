@@ -2,7 +2,7 @@ import { ChevronDown, MessageCircle, Phone } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
-import { dateTime, OUTCOME, reasonText, STATUS, why, type Tone } from "../lib/format";
+import { dateTime, OUTCOME, reasonText, STATUS, utc, why, type Tone } from "../lib/format";
 import type { Contact } from "../lib/types";
 import { Badge } from "./ui";
 
@@ -71,7 +71,11 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
   const live = isLive(c);
   const followUp = c.purpose === "follow_up";
   const joining = c.purpose === "joining";
-  const detail = [showMember && (followUp ? "Follow-up after a call" : joining && "About joining"), c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
+  const tz = me!.gym!.timezone;
+  const later = c.status === "queued" && c.not_before && utc(c.not_before) > new Date() ? c.not_before : null;
+  const tries = c.tries ?? 0;
+  const tried = ["queued", "no_answer"].includes(c.status) ? tries > 0 && `${tries} missed call${tries === 1 ? "" : "s"}` : tries > 1 && `Call ${tries}`;
+  const detail = [showMember && (followUp ? "Follow-up after a call" : joining && "About joining"), tried, c.reason && `Reason: ${reasonText[c.reason] ?? c.reason}`, c.note && why(c.note)].filter(Boolean).join(" · ");
   const Icon = c.channel === "voice" ? Phone : MessageCircle;
 
   return (
@@ -89,7 +93,7 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
             <span className="font-medium">{c.purpose === "requested_callback" ? "Callback they asked for" : followUp ? "Follow-up after a call" : joining ? "Call about joining" : "Renewal call"}</span>
           )}
           <p className="truncate text-xs text-muted">
-            {dateTime(c.sent_at ?? c.created_at, me!.gym!.timezone)}
+            {later ? `${c.channel === "voice" ? "Next call" : "Goes out"} ${dateTime(later, tz)}` : dateTime(c.sent_at ?? c.created_at, tz)}
             {detail && ` · ${detail}`}
           </p>
         </div>

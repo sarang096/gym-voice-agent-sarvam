@@ -83,6 +83,7 @@ const WHY: Record<string, string> = {
   max_attempts_reached: "Already tried the maximum times",
   max_callbacks_reached: "No callbacks left this time",
   contacted_recently: "Contacted recently",
+  called_today: "Already called today",
   outside_contact_hours: "Outside calling hours",
   outbound_disabled: "All sending is switched off",
   campaign_ended: "The campaign ended first",

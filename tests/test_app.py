@@ -278,6 +278,134 @@ def test_preview_queues_nothing():
     assert contacts() == []
 
 
+# --- calling again when nobody picks up ---
+def nobody_picks_up(hours=8 * 24):
+    """Runs the worker every hour while every call goes unanswered. Returns when M1 was called, in India time."""
+    for _ in range(hours):
+        dispatcher.tick(Clock.now)
+        for c in contacts():
+            if c.status == "sent":
+                client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{c.id}", "status": "no-answer"})
+        Clock.now += timedelta(hours=1)
+    times = sorted(c.sent_at for c in contacts() if c.member_id == 1 and c.sent_at)
+    return [f"{t + timedelta(hours=5.5):%a %H:%M}" for t in times]
+
+
+def waiting():
+    return [c for c in contacts() if c.status == "queued" and c.purpose != "follow_up"]
+
+
+@pytest.mark.parametrize("start,days,calls", [
+    (NOON, 1, ["Wed 12:00"]),
+    (NOON, 2, ["Wed 12:00", "Thu 12:00"]),
+    (NOON, 3, ["Wed 12:00", "Thu 12:00", "Fri 12:00"]),
+    (NOON, 7, ["Wed 12:00", "Thu 12:00", "Fri 12:00"]),  # three tries is this gym's limit
+    (NOON + timedelta(days=3), 3, ["Sat 12:00", "Mon 12:00", "Tue 12:00"]),  # closed on Sunday
+    (NOON + timedelta(hours=8), 3, ["Thu 10:00", "Fri 10:00", "Sat 10:00"])])  # started at 20:00
+def test_a_campaign_calls_again_the_next_day(ch, start, days, calls):
+    add(7)
+    Clock.now = start
+    campaign(runs_for_days=days)
+    assert nobody_picks_up() == calls and waiting() == []
+
+
+@pytest.mark.parametrize("update", [
+    {"status": "no-answer"}, {"status": "busy"}, {"status": "completed", "answered_by_voice_mail": True},
+    {"status": "failed", "error_message": "Number is switched off"}])
+def test_every_way_of_missing_a_call(ch, update):
+    add()
+    finish(start_call(), **update)  # reported twice, but queued once
+    missed, again = contacts()
+    assert (missed.status, again.status, again.not_before) == ("no_answer", "queued", NOON + timedelta(days=1))
+    Clock.now = again.not_before - timedelta(minutes=1)
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1]
+    Clock.now = again.not_before
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1, 1]
+
+
+@pytest.mark.parametrize("updates", [
+    [{"status": "completed"}], [{"status": "in-progress"}, {"status": "failed"}],  # they picked up, then it broke off
+    [{"status": "failed", "transcript": "user: hello"}], [{"status": "error"}], [{"status": "stopped"}], [{"status": "canceled"}]])
+def test_other_calls_are_not_made_again(ch, updates):
+    add()
+    cid = start_call()
+    for u in updates:
+        finish(cid, **u)
+    assert waiting() == [] and contacts()[0].status != "no_answer"
+
+
+def test_a_lost_missed_call_is_made_again_too(ch, monkeypatch):
+    add()
+    cid = start_call()
+    monkeypatch.setattr(settings, "dry_run", False)
+    monkeypatch.setattr(httpx, "get", lambda url, **k: httpx.Response(200, request=httpx.Request("GET", url), json={
+        "id": f"p-{cid}", "status": "no-answer"}))
+    dispatcher.catch_up(NOON + timedelta(minutes=20))
+    assert [c.not_before for c in waiting()] == [NOON + timedelta(days=1)]
+
+
+def test_call_now_is_a_single_call(ch):
+    add()
+    call_now = lambda: client.post("/api/contacts", headers=OWNER, json={"member_id": 1})
+    assert call_now().status_code == 202
+    nobody_picks_up(hours=1)
+    assert waiting() == [] and call_now().json()["detail"] == {"blocked": "called_today"}
+    Clock.now = NOON + timedelta(hours=22)  # 10:00 the next day
+    assert call_now().status_code == 202
+
+
+def test_a_missed_call_waits_a_day_and_an_answered_one_the_full_gap(ch):
+    add(), add(n=2)
+    missed = start_call()
+    answered = next(c.id for c in contacts() if c.member_id == 2)
+    finish(missed, status="no-answer"), finish(answered)
+    codes = lambda days: (setattr(Clock, "now", NOON + timedelta(days=days)), (why(1), why(2)))[1]
+    assert [codes(d) for d in (0, 1, 2)] == [("called_today", "contacted_recently"), ("ok", "contacted_recently"), ("ok", "ok")]
+    client.patch("/api/gym", headers=OWNER, json={"min_gap_hours": 0})
+    assert codes(0) == ("ok", "ok")  # an owner who wants no gap gets none
+
+
+def test_two_campaigns_and_call_now_still_make_one_call_a_day(ch):
+    add(7)
+    campaign(runs_for_days=5), campaign(runs_for_days=5)
+    assert nobody_picks_up(hours=22) == ["Wed 12:00"]  # until 10:00 on Thursday
+    assert client.post("/api/contacts", headers=OWNER, json={"member_id": 1}).status_code == 202
+    assert nobody_picks_up() == ["Wed 12:00", "Thu 10:00", "Fri 10:00"] and waiting() == []
+
+
+@pytest.mark.parametrize("change,note", [
+    (lambda: whatsapp("STOP"), "opted_out"),
+    (lambda: client.patch("/api/members/1", headers=OWNER, json={"expiry_date": "2027-02-01"}), "not_due_yet"),
+    (lambda: client.post(f"/api/campaigns/{contacts()[0].campaign_id}/stop", headers=OWNER), "campaign_stopped")])
+def test_the_next_call_is_dropped_when_it_is_no_longer_wanted(ch, change, note):
+    add()
+    finish(start_call(), status="no-answer")
+    change()
+    Clock.now = NOON + timedelta(days=1)
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1] and contacts()[1].note == note
+
+
+def test_stopping_a_campaign_covers_calls_that_are_ringing(ch):
+    add()
+    cid = start_call()
+    assert client.post(f"/api/campaigns/{contacts()[0].campaign_id}/stop", headers=OWNER).json() == {"cancelled": 0}
+    finish(cid, status="no-answer")
+    assert contacts()[0].status == "no_answer" and waiting() == []
+
+
+def test_a_campaign_counts_people_not_calls(ch):
+    add(), add(n=2)
+    finish(start_call(), status="no-answer")
+    c = client.get("/api/campaigns", headers=OWNER).json()[0]
+    assert (c["total"], c["queued"], c["live"]) == (2, 1, 1)
+    d = client.get(f"/api/campaigns/{c['id']}", headers=OWNER).json()
+    assert [(p["member_id"], p["status"], p["tries"]) for p in d["contacts"]] == [(1, "queued", 1), (2, "sent", 1)]
+    assert d["status"] == {"queued": 1, "sent": 1}
+
+
 # --- failures ---
 def test_rejected_send_does_not_use_an_attempt(ch):
     add()
