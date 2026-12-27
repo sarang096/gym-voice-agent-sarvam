@@ -3,6 +3,7 @@ import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { isCallingTime } from "../lib/format";
+import { connectLive } from "../lib/live";
 import { Logo } from "./Logo";
 import { Loading } from "./ui";
 
@@ -21,6 +22,7 @@ export function AppShell() {
   const [open, setOpen] = useState(false);
   const { pathname } = useLocation();
   useEffect(() => setOpen(false), [pathname]);
+  useEffect(connectLive, []);
   const gym = me!.gym!;
   const callingNow = isCallingTime(gym);
 

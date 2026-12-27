@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { useConnected, useOnChange } from "./live";
 
-/** Loads a GET endpoint. With everyMs, keeps it fresh while the tab is visible (live call statuses). */
+const BACKUP_MS = 30_000;
+
+/** Loads a GET endpoint. With everyMs, keeps it fresh (live call statuses): the backend says when something
+ * changed. While that connection is down, it asks every everyMs instead, and every 30 seconds as a backup. */
 export function useData<T>(path: string | null, everyMs = 0) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const latest = useRef(0);
+  const live = useConnected();
 
   const reload = useCallback(async () => {
     if (!path) return;
@@ -25,12 +30,16 @@ export function useData<T>(path: string | null, everyMs = 0) {
     setData(null);
     setError("");
     reload();
+  }, [reload]);
+
+  useOnChange(reload, everyMs > 0);
+  useEffect(() => {
     if (!everyMs) return;
     const timer = setInterval(() => {
       if (!document.hidden) reload();
-    }, everyMs);
+    }, live ? BACKUP_MS : everyMs);
     return () => clearInterval(timer);
-  }, [reload, everyMs]);
+  }, [reload, everyMs, live]);
 
   return { data, error, reload };
 }

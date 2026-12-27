@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import logs
+from . import logs, updates
 from .config import settings
 from .dispatcher import run_worker
 from .models import Heartbeat, SessionLocal, utcnow
@@ -34,6 +34,7 @@ app = FastAPI(title="Gym retention agent", lifespan=lifespan,
 app.include_router(owner)
 app.include_router(tools)
 app.include_router(hooks)
+app.include_router(updates.router)
 
 
 @app.middleware("http")

@@ -55,9 +55,14 @@ React, Vite and Tailwind, in `web/`. FastAPI serves the built files, so there is
 | `/app` | Today at a glance: what needs the owner, how far calls get, who is due, the latest calls |
 | `/app/members` | Members, and people who want to join; open one to call now, record what happened at the desk, or change consent |
 | `/app/campaigns` | Preview who will and won't be contacted (and why), start, watch it run, stop it |
-| `/app/calls` | Every call and message with its transcript, updating by itself |
+| `/app/calls` | Every call and message with its transcript, updating the moment something changes |
 | `/app/attention` | Payments to confirm, members on hold, and what members wrote |
 | `/app/plans`, `/app/settings` | The prices the agent may offer, and the gym's calling hours and limits |
+
+**Live updates:** the open dashboard keeps one WebSocket to `/api/live`. After every save, the backend sends "changed" to
+that gym's open pages, and they load their data again through the normal API (`app/updates.py`, `web/src/lib/live.ts`).
+If the connection drops, the pages ask every few seconds until it is back. A worker running as its own process can't
+reach the pages, so the statuses it sets show up within 30 seconds; results from Bolna's webhook are still instant.
 
 The photos are from Unsplash: see `web/src/assets/photos/CREDITS.md`.
 

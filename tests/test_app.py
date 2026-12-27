@@ -24,8 +24,9 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
+from starlette.websockets import WebSocketDisconnect
 
-from app import calls, dispatcher, followup, gyms, inbound, main, models, optout, policy, routes
+from app import calls, dispatcher, followup, gyms, inbound, main, models, optout, policy, routes, updates
 from app.channels import registry
 from app.channels.base import Rejected, RetryLater
 from app.config import settings
@@ -1255,3 +1256,93 @@ def test_website_is_served_without_hiding_the_api(tmp_path, monkeypatch):
     assert client.get("/api/config").json() == {"supabase_url": "https://test.supabase.co", "supabase_anon_key": "anon-key"}
     monkeypatch.setattr(main, "WEB", tmp_path / "missing")
     assert client.get("/").status_code == 503
+
+
+# ------------------------------------------------------------ live updates (WebSocket)
+@contextlib.contextmanager
+def dashboard(who=OWNER):
+    with client.websocket_connect("/api/live") as ws:
+        ws.send_text(who["Authorization"].removeprefix("Bearer "))
+        assert ws.receive_text() == "ready"
+        yield ws
+
+
+def test_open_page_hears_about_a_call_the_moment_it_changes(ch):
+    add()
+    cid = start_call()
+    with dashboard() as ws:
+        r = client.post("/webhooks/bolna", headers=BOLNA, json={"id": f"p-{cid}", "status": "in-progress"})
+        assert r.status_code == 200 and contacts()[0].status == "in_progress"
+        assert ws.receive_text() == "changed"
+
+
+def test_open_page_hears_the_worker_thread(ch):
+    add()
+    campaign()
+    with dashboard() as ws, ThreadPoolExecutor(1) as other_thread:
+        other_thread.submit(dispatcher.tick, Clock.now).result()
+        assert ws.receive_text() == "changed" and contacts()[0].status == "sent"
+
+
+def test_open_page_hears_nothing_about_another_gym(monkeypatch):
+    second_gym()
+    told = []
+    real = updates.tell
+    monkeypatch.setattr(updates, "tell", lambda gym_id: (told.append(gym_id), real(gym_id)))
+    with dashboard(OTHER) as theirs:
+        add()  # a member of gym 1
+        add(n=2, gym=2)
+        assert theirs.receive_text() == "changed" and told == [1, 2]
+        assert [gym for gym, _ in updates._pages.values()] == [2]
+        updates.tell(1)
+        time.sleep(updates.BUNDLE_SECONDS + 0.2)
+        assert not any(wake.is_set() for wake in updates._pages)  # gym 1's news never reached this page
+    assert not updates._pages  # a closed page is forgotten
+
+
+def test_many_changes_are_told_once():
+    with dashboard() as ws:
+        for _ in range(20):
+            updates.tell(1)
+        assert ws.receive_text() == "changed"
+        time.sleep(updates.BUNDLE_SECONDS + 0.2)
+        assert not any(wake.is_set() for wake in updates._pages)
+
+
+@pytest.mark.parametrize("token", ["", "nonsense", signed_in("u1", exp=1)["Authorization"][7:],
+                                   signed_in("nobody")["Authorization"][7:]])
+def test_live_updates_need_a_signed_in_owner_with_a_gym(token):
+    with client.websocket_connect("/api/live") as ws:
+        ws.send_text(token)
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_text()
+    assert e.value.code == 4401 and not updates._pages
+
+
+def test_nothing_is_told_when_a_save_is_undone(monkeypatch):
+    told = []
+    monkeypatch.setattr(updates, "tell", told.append)
+    with SessionLocal() as db:
+        db.add(Plan(gym_id=1, name="x", price=1, duration_days=1))
+        db.flush()
+        db.rollback()
+        db.commit()
+    assert told == []
+
+
+def test_a_save_in_two_steps_is_told_only_at_the_end(monkeypatch):
+    told = []
+    monkeypatch.setattr(updates, "tell", told.append)
+    for undo_step in (False, True):
+        with SessionLocal() as db:
+            db.add(Plan(gym_id=1, name="x", price=1, duration_days=1))
+            db.flush()
+            with contextlib.suppress(ValueError), db.begin_nested():
+                db.add(Plan(gym_id=1, name="y", price=1, duration_days=1))
+                db.flush()
+                if undo_step:
+                    raise ValueError
+            assert told == []
+            db.commit()
+        assert told == [1]
+        told.clear()
