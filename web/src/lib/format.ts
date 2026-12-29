@@ -43,7 +43,6 @@ export const STATUS: Record<string, [string, Tone]> = {
   sending: ["Dialling", "info"],
   sent: ["Ringing", "info"],
   in_progress: ["On the call", "accent"],
-  ended: ["Ended, getting transcript", "info"],
   completed: ["Completed", "good"],
   no_answer: ["No answer", "warn"],
   failed: ["Failed", "bad"],
@@ -53,8 +52,6 @@ export const STATUS: Record<string, [string, Tone]> = {
 
 export const OUTCOME: Record<string, [string, Tone]> = {
   accepted: ["Took an offer", "good"],
-  frozen: ["Froze membership", "good"],
-  trainer_session: ["Wants a trainer session", "good"],
   renewed: ["Paid and renewed", "accent"],
   joined: ["Paid and joined", "accent"],
   declined: ["Declined", "muted"],
@@ -88,16 +85,32 @@ const WHY: Record<string, string> = {
   outbound_disabled: "All sending is switched off",
   campaign_ended: "The campaign ended first",
   campaign_stopped: "The campaign was stopped",
-  frozen: "Membership was frozen",
   awaiting_payment: "Waiting for payment",
-  trainer_session: "Took a trainer session",
   declined: "Said no this time",
   moved_away: "Moved away",
   "no result received": "No result came back",
 };
 
-/** A rule code from the backend, in words. */
-export const why = (code: string) => WHY[code] ?? (code.startsWith("retrying") ? "Will retry shortly" : code.replace(/_/g, " "));
+/** Notes from the phone company, WhatsApp or our own set-up. Those are written for programmers (the server's log has
+ * them in full), so the owner reads only what they mean. */
+const TECHNICAL: [RegExp, string][] = [
+  [/^retrying/, "Will retry shortly"],
+  [/^unconfirmed/, "The connection dropped while sending, so it may not have gone out"],
+  [/^HTTP/, "Refused before it went out"],
+  [/ is missing|must start with|has no phone number/, "Not set up on this server yet"],
+  [/NDNC|DND/, "Their number is on the national Do Not Disturb list"],
+  [/rate limit/i, "Too many calls at the same moment"],
+  [/switched off/i, "Their phone was switched off"],
+];
+
+/** A rule code or a note from the backend, in words. */
+export function why(code: string) {
+  const known = WHY[code] ?? TECHNICAL.find(([pattern]) => pattern.test(code))?.[1];
+  return known ?? (/^\w+$/.test(code) ? code.replace(/_/g, " ") : "The call couldn't be connected");
+}
+
+/** The same words, inside a sentence. */
+export const midSentence = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
 
 export const reasonText: Record<string, string> = {
   price: "Price",

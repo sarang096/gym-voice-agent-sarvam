@@ -23,12 +23,26 @@ def matches(given: str | None, expected: str) -> None:
         raise HTTPException(401, "Bad secret")
 
 
-def tool(x_api_secret: str | None = Header(None)):
-    matches(x_api_secret, settings.tool_secret)
+def tool(authorization: str | None = Header(None)):
+    """Sarvam sends the secret as a bearer token when the agent uses one of its functions."""
+    scheme, _, token = (authorization or "").partition(" ")
+    matches(token if scheme.lower() == "bearer" else None, settings.tool_secret)
 
 
-def bolna(x_webhook_secret: str | None = Header(None)):
-    matches(x_webhook_secret, settings.bolna_webhook_secret)
+def call_token(contact_id: str) -> str:
+    """Goes out with a call and comes back with its result. Sarvam signs the results of campaigns but not of single
+    calls, so this is how we know a result is real. It is different for every call and can't be guessed."""
+    return hmac.new(settings.sarvam_webhook_secret.encode(), contact_id.encode(), hashlib.sha256).hexdigest()
+
+
+def sarvam(result: dict) -> str:
+    """Checks a call result and returns the contact_id it is proven to belong to."""
+    if not settings.sarvam_webhook_secret:
+        raise HTTPException(503, "SARVAM_WEBHOOK_SECRET is not set in .env")
+    ours = (result.get("webhook_config") or {}).get("metadata") or {}
+    contact_id = str(ours.get("contact_id") or "")
+    matches(str(ours.get("token") or ""), call_token(contact_id))
+    return contact_id
 
 
 def whatsapp_signature(body: bytes, header: str | None) -> None:
@@ -59,7 +73,7 @@ def owner(authorization: str | None = Header(None)) -> User:
     and this only verifies the signature, the audience and the expiry."""
     scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not token:
-        raise HTTPException(401, "Sign in first")
+        raise HTTPException(401, "Sign in first.")
     try:
         if settings.supabase_jwt_secret:  # projects still on Supabase's legacy shared secret
             claims = jwt.decode(token, settings.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated",
@@ -76,5 +90,5 @@ def owner(authorization: str | None = Header(None)) -> User:
         log.info("Sign-in token refused: %s", e)
         raise HTTPException(401, "Your session has expired. Sign in again.")
     if not claims.get("sub"):  # the public anon key is a token too, but belongs to nobody
-        raise HTTPException(401, "Sign in first")
+        raise HTTPException(401, "Sign in first.")
     return User(id=claims["sub"], email=claims.get("email") or "")

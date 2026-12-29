@@ -92,7 +92,7 @@ const FEATURES = [
   {
     icon: BadgeIndianRupee,
     title: "Only offers you approved",
-    text: "Too expensive? It offers a cheaper plan. No time? A free freeze. Prices come from your plan list, never from the AI.",
+    text: "Too expensive? It offers a cheaper plan. Comes often? A longer plan, with your discount. Prices come from your plan list, never from the AI.",
   },
   {
     icon: ShieldCheck,
@@ -130,7 +130,7 @@ const FAQ = [
   ],
   [
     "Can it call people who haven't joined yet?",
-    "Yes, if they asked you about joining and agreed to a call. It offers them your plan for new members, and they become a member once you mark it paid.",
+    "Yes, if they asked you about joining and agreed to a call. It offers them your plans, and they become a member once you mark it paid.",
   ],
   [
     "What does the agent actually say?",
@@ -146,7 +146,7 @@ const FAQ = [
   ],
   [
     "What language does it speak?",
-    "Simple Indian English. It also understands Hindi and Hinglish ways of saying no, like “call mat karo”.",
+    "It starts in English and follows the member: Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil or Telugu. You read every transcript in English.",
   ],
   [
     "Can I try it without calling anyone?",

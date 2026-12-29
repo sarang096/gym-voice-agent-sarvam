@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, errorText } from "./api";
 import { useConnected, useOnChange } from "./live";
 
 const BACKUP_MS = 30_000;
@@ -22,7 +22,7 @@ export function useData<T>(path: string | null, everyMs = 0) {
         setError("");
       }
     } catch (e) {
-      if (request === latest.current) setError((e as Error).message);
+      if (request === latest.current) setError(errorText(e));
     }
   }, [path]);
 

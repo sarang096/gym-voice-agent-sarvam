@@ -84,6 +84,12 @@ body {
     border-color: var(--color-accent-dim);
     box-shadow: 0 0 0 3px rgb(200 245 60 / 0.15);
   }
+  [data-invalid] .field {
+    border-color: var(--color-bad);
+  }
+  [data-invalid] .field:focus {
+    box-shadow: 0 0 0 3px rgb(248 113 113 / 0.2);
+  }
   .field::placeholder {
     color: #6b7280;
   }

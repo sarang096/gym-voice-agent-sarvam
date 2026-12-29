@@ -11,7 +11,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from . import security
-from .models import GymUser, SessionLocal
+from .models import GymOwner, SessionLocal
 
 router = APIRouter()
 BUNDLE_SECONDS = 0.3  # a campaign changes many calls at once: tell the page once, not 100 times
@@ -50,7 +50,7 @@ def _forget_gyms(db: Session):
 def _gym_of(token: str) -> int:
     user = security.owner(f"Bearer {token}")
     with SessionLocal() as db:  # closed right away: an open page must not hold a database connection
-        link = db.get(GymUser, user.id)
+        link = db.get(GymOwner, user.id)
     if not link:
         raise HTTPException(403, "no_gym")
     return link.gym_id

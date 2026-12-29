@@ -31,6 +31,7 @@ export type Member = {
   opted_out: boolean;
   on_hold: string | null;
   settled: string | null;
+  taken_care_of?: boolean; // only in the list: called lately, or a call is waiting
 };
 
 export type Contact = {
@@ -58,7 +59,6 @@ export type Plan = {
   off_peak: boolean;
   max_discount_pct: number;
   description: string;
-  new_members_only: boolean;
 };
 
 export type Decision = { allowed: boolean; code: string; wait: boolean };

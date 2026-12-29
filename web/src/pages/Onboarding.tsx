@@ -1,10 +1,11 @@
 import { ArrowRight, Sparkles, UserPlus } from "lucide-react";
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState } from "react";
 import photo from "../assets/photos/kit.webp";
 import { Logo } from "../components/Logo";
 import { Button, ErrorBox, Field } from "../components/ui";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { useForm } from "../lib/useForm";
 
 function timezones() {
   const all = Intl.supportedValuesOf?.("timeZone") ?? [];
@@ -24,34 +25,18 @@ export default function Onboarding() {
   const [name, setName] = useState("");
   const [timezone, setTimezone] = useState(() => guessTimezone(zones));
   const [sample, setSample] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, fields, run } = useForm("name", "timezone");
 
-  async function attempt(work: () => Promise<void>) {
-    setBusy(true);
-    setError("");
-    try {
-      await work();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-    setBusy(false);
-  }
-
-  const createGym = (e: FormEvent) => {
-    e.preventDefault();
-    attempt(async () => {
-      await api("/gym", "POST", { name: name.trim(), timezone });
-      setStep(2);
-    });
-  };
+  const createGym = run(async () => {
+    await api("/gym", "POST", { name: name.trim(), timezone });
+    setStep(2);
+  });
 
   // Loading the owner again shows they now have a gym, and the app opens the dashboard
-  const finish = () =>
-    attempt(async () => {
-      if (sample) await api("/gym/sample-members", "POST");
-      await refreshMe();
-    });
+  const finish = run(async () => {
+    if (sample) await api("/gym/sample-members", "POST");
+    await refreshMe();
+  });
 
   return (
     <div className="grid min-h-dvh lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
@@ -88,7 +73,7 @@ export default function Onboarding() {
                 Signed in as {me?.user.email}. The agent says this name when it calls, so use the one members know.
               </p>
               <div className="mt-8 space-y-5">
-                <Field label="Gym name">
+                <Field label="Gym name" error={fields.name}>
                   <input
                     className="field"
                     required
@@ -100,7 +85,7 @@ export default function Onboarding() {
                     onChange={(e) => setName(e.target.value)}
                   />
                 </Field>
-                <Field label="Timezone" hint="Calling hours follow this clock.">
+                <Field label="Timezone" hint="Calling hours follow this clock." error={fields.timezone}>
                   <select className="field" value={timezone} onChange={(e) => setTimezone(e.target.value)}>
                     {zones.map((z) => (
                       <option key={z} value={z}>

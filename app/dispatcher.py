@@ -4,19 +4,19 @@ import logging
 import threading
 from datetime import datetime, timedelta
 
-import httpx
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from . import calls, policy
 from .channels.base import Rejected, RetryLater
 from .channels.registry import get_channel
+from .channels.sarvam import fetch_result
 from .config import settings
 from .models import Contact, Gym, Heartbeat, InboundMessage, Member, SessionLocal, locked, utcnow
 
 log = logging.getLogger("dispatcher")
 _lock = threading.Lock()
-LIVE = ("sending", "sent", "in_progress")  # holds a line; "ended" (hung up, results pending) does not
+LIVE = calls.OPEN  # these hold a line
 BATCH = 200
 
 
@@ -29,8 +29,8 @@ def enqueue(db: Session, member: Member, channel: str, purpose: str, *, campaign
     return c
 
 
-def _live_calls(db: Session, now: datetime, *, member_id: int | None = None, gym_id: int | None = None) -> int:
-    """Calls on the line: for one member, one gym, or (no filter) the whole shared Bolna account."""
+def live_calls(db: Session, now: datetime, *, member_id: int | None = None, gym_id: int | None = None) -> int:
+    """Calls on the line: for one member, one gym, or (no filter) the whole shared Sarvam account."""
     q = select(func.count(Contact.id)).where(
         Contact.channel == "voice", Contact.status.in_(LIVE), Contact.sent_at > now - timedelta(minutes=15))
     if member_id:
@@ -54,9 +54,9 @@ def _claim(db: Session, contact_id: str, now: datetime) -> Contact | None:
             return None
         if c.not_after and now > c.not_after:
             c.status, c.note = "skipped", "campaign_ended"
-        elif c.channel == "voice" and (_live_calls(db, now) >= settings.max_concurrent_calls
-                                       or _live_calls(db, now, gym_id=member.gym_id) >= member.gym.max_concurrent_calls
-                                       or _live_calls(db, now, member_id=member.id)):
+        elif c.channel == "voice" and (live_calls(db, now) >= settings.max_concurrent_calls
+                                       or live_calls(db, now, gym_id=member.gym_id) >= member.gym.max_concurrent_calls
+                                       or live_calls(db, now, member_id=member.id)):
             pass  # stays queued, a line will free up
         else:
             d = policy.check(db, member, c.channel, c.purpose, now)
@@ -84,6 +84,7 @@ def process(db: Session, contact_id: str, now: datetime | None = None) -> bool:
         log.error("%s can't send right now: %s", c.channel, e)
         status, note, healthy = "queued", f"retrying: {e}", False
     except Rejected as e:
+        log.error("%s refused contact %s: %s", c.channel, c.id, e)  # the website only says that it was refused
         status, note = "not_sent", str(e)
     except Exception as e:  # e.g. a timeout: it may have gone out, so it counts and is not retried
         log.error("Send result unknown for contact %s: %s", c.id, type(e).__name__)
@@ -120,12 +121,12 @@ def tick(now: datetime | None = None) -> None:
         for cid, channel, gym_id in rows:
             if channel in paused or gym_id not in open_now or (channel == "voice" and gym_id in busy):
                 continue
-            if channel == "voice" and _live_calls(db, now) >= settings.max_concurrent_calls:
+            if channel == "voice" and live_calls(db, now) >= settings.max_concurrent_calls:
                 paused.add(channel)
                 continue
             if not process(db, cid, now):
                 paused.add(channel)
-            if channel == "voice" and _live_calls(db, now, gym_id=gym_id) >= gyms[gym_id].max_concurrent_calls:
+            if channel == "voice" and live_calls(db, now, gym_id=gym_id) >= gyms[gym_id].max_concurrent_calls:
                 busy.add(gym_id)
             sent += 1
             if sent >= BATCH:
@@ -137,22 +138,21 @@ def catch_up(now: datetime | None = None) -> None:
     now = now or utcnow()
     with SessionLocal() as db:
         stuck = db.scalars(select(Contact).where(
-            Contact.channel == "voice", Contact.status.in_(calls.OPEN), Contact.sent_at < now - timedelta(minutes=15))
+            Contact.channel == "voice", Contact.status.in_(LIVE), Contact.sent_at < now - timedelta(minutes=15))
             .order_by(Contact.sent_at).limit(20)).all()
         for c in stuck:
             too_old = c.sent_at < now - timedelta(hours=24)
             try:
                 if c.provider_id and not settings.dry_run:
-                    r = httpx.get(f"https://api.bolna.ai/executions/{c.provider_id}", timeout=20,
-                                  headers={"Authorization": f"Bearer {settings.bolna_api_key}"})
-                    r.raise_for_status()
-                    calls.apply_update(db, {**r.json(), "id": c.provider_id})
+                    result = fetch_result(c)
+                    if result:
+                        calls.apply_result(db, c.id, **result)
             except Exception as e:
                 db.rollback()
                 log.error("Catch-up failed for contact %s: %s", c.id, type(e).__name__)
-            if c.status in calls.OPEN and (too_old or not c.provider_id):
-                # A call that hung up did connect, so it still counts as answered
-                c.status = "completed" if c.status == "ended" else "failed"
+            if c.status in LIVE and (too_old or not c.provider_id):
+                # Once the agent used one of its functions they were talking, so it still counts as answered
+                c.status = "completed" if c.status == "in_progress" else "failed"
                 c.note = "no result received"
             db.commit()
 

@@ -1,41 +1,35 @@
-"""Applies a Bolna call update. Used by the webhook and by the catch-up poll."""
+"""Applies the result of a phone call. Used by Sarvam's webhook and by the catch-up poll."""
+import logging
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import followup, optout, policy
 from .models import Campaign, Contact, locked, utcnow
 
-STATUS = {"in-progress": "in_progress", "call-disconnected": "ended", "completed": "completed",
-          "no-answer": "no_answer", "busy": "no_answer", "failed": "failed", "error": "failed", "stopped": "failed",
-          "canceled": "not_sent", "balance-low": "not_sent"}
-# Not final yet. "ended" means hung up: the line is free again, but the transcript comes a few minutes later.
-OPEN = ("sending", "sent", "in_progress", "ended")
-STEP = {"sending": 0, "sent": 1, "in_progress": 2, "ended": 3}  # final statuses rank above all of these
+log = logging.getLogger("calls")
+STATUS = {"connected": "completed", "no_answer": "no_answer", "busy": "no_answer", "failed": "failed"}
+OPEN = ("sending", "sent", "in_progress")  # no result yet
 
 
-def apply_update(db: Session, p: dict) -> bool:
-    context = p.get("context_details") or {}
-    contact_id = (context.get("recipient_data") or {}).get("contact_id")
-    status = STATUS.get(p.get("status"))
-    if not status:
+def apply_result(db: Session, contact_id: str, *, status: str | None, call_id: str | None = None,
+                 problem: str | None = None, voicemail: bool = False, transcript: str = "") -> bool:
+    c = db.scalar(locked(select(Contact).where(Contact.id == contact_id)))
+    status = STATUS.get(status)
+    if not c or not status:
         return False
-    key = Contact.provider_id == p["id"] if p.get("id") else None
-    c = db.scalar(locked(select(Contact).where(key))) if key is not None else None
-    if not c and contact_id:
-        c = db.scalar(locked(select(Contact).where(Contact.id == contact_id)))
-    if not c:
-        return False
-    never_connected = p["status"] == "failed" and c.status in ("sending", "sent") and not p.get("transcript")
-    if (status == "completed" and p.get("answered_by_voice_mail")) or never_connected:  # for example: phone switched off
+    never_connected = status == "failed" and c.status in ("sending", "sent") and not transcript
+    if (status == "completed" and voicemail) or never_connected:  # for example: phone switched off
         status = "no_answer"
-    c.provider_id = c.provider_id or p.get("id")
+    c.provider_id = c.provider_id or call_id
     result = None
-    # Only move forward: a late "in-progress" must not put a finished call back on the line
-    if c.status in OPEN and STEP.get(status, len(STEP)) > STEP[c.status]:
-        c.status, c.note = status, p.get("error_message") or None
+    if c.status in OPEN:  # a result can come twice, and the second one must not change anything
+        c.status, c.note = status, problem
         result = status
-    if p.get("transcript") and not c.transcript:
-        c.transcript = p["transcript"]
+        if problem:
+            log.warning("Contact %s: %s", c.id, problem)  # the website puts this in plainer words
+    if transcript and not c.transcript:
+        c.transcript = transcript
         # Safety net for when the agent forgets to call log-outcome
         intent = optout.classify_transcript(c.transcript)
         if intent == "opt_out":

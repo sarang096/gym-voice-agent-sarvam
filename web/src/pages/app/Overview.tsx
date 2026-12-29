@@ -5,7 +5,7 @@ import banner from "../../assets/photos/banner.webp";
 import { ContactRow } from "../../components/calls";
 import { Funnel } from "../../components/charts";
 import { Badge, Button, buttonClass, Card, Empty, ErrorBox, Loading, Stat, useToast } from "../../components/ui";
-import { api } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { agoText, day, daysUntil, dueText, hour, isCallingTime, WEEKDAYS } from "../../lib/format";
 import type { Contact, Member, Stats } from "../../lib/types";
@@ -40,7 +40,7 @@ function EmptyGym({ onFilled }: { onFilled: () => void }) {
                 toast(`Added ${r.added} sample members. Their numbers are made up.`);
                 onFilled();
               } catch (e) {
-                toast((e as Error).message, false);
+                toast(errorText(e), false);
               }
               setBusy(false);
             }}
@@ -63,7 +63,7 @@ export default function Overview() {
   const gym = me!.gym!;
   const stats = useData<Stats>("/stats", 10_000);
   const calls = useData<Contact[]>("/calls?limit=6", 5_000);
-  const members = useData<Member[]>("/members?limit=500");
+  const members = useData<Member[]>("/members?limit=500", 30_000);
 
   const reloadAll = () => {
     stats.reload();
@@ -108,7 +108,7 @@ export default function Overview() {
 
   const due = (members.data ?? [])
     .map((m) => ({ m, days: daysUntil(m.expiry_date, gym.timezone) }))
-    .filter(({ m, days }) => m.status !== "left" && !m.opted_out && !m.settled && days >= -gym.days_after_expiry && days <= gym.days_before_expiry)
+    .filter(({ m, days }) => m.status !== "left" && !m.opted_out && !m.settled && !m.taken_care_of && days >= -gym.days_after_expiry && days <= gym.days_before_expiry)
     .sort((a, b) => a.days - b.days);
   const needs = s.on_hold + s.awaiting_payment;
 
@@ -172,13 +172,19 @@ export default function Overview() {
           <div className="flex items-center justify-between px-6 pt-6">
             <div>
               <h2 className="font-semibold">Due for a call</h2>
-              <p className="mt-1 text-xs text-muted">Plans that end soon or just ended, and people who want to join.</p>
+              <p className="mt-1 text-xs text-muted">Plans that end soon or just ended, and people who want to join. Anyone just called is left out.</p>
             </div>
             <Link to="/app/members" className="shrink-0 text-sm whitespace-nowrap text-muted hover:text-accent">
               All members
             </Link>
           </div>
-          {due.length ? (
+          {members.error ? (
+            <div className="p-6">
+              <ErrorBox retry={members.reload}>{members.error}</ErrorBox>
+            </div>
+          ) : !members.data ? (
+            <Loading />
+          ) : due.length ? (
             <ul className="mt-3 divide-y divide-line">
               {due.slice(0, 6).map(({ m, days }) => (
                 <li key={m.id}>
@@ -203,7 +209,7 @@ export default function Overview() {
               ))}
             </ul>
           ) : (
-            <p className="px-6 py-10 text-center text-sm text-muted">Nobody's plan ends soon. Enjoy the quiet.</p>
+            <p className="px-6 py-10 text-center text-sm text-muted">Nobody to call right now. Enjoy the quiet.</p>
           )}
         </Card>
       </div>
@@ -218,7 +224,13 @@ export default function Overview() {
             All calls
           </Link>
         </div>
-        {calls.data?.length ? (
+        {calls.error ? (
+          <div className="border-t border-line p-6">
+            <ErrorBox retry={calls.reload}>{calls.error}</ErrorBox>
+          </div>
+        ) : !calls.data ? (
+          <Loading />
+        ) : calls.data.length ? (
           <ul className="divide-y divide-line border-t border-line">
             {calls.data.map((c) => (
               <ContactRow key={c.id} c={c} />

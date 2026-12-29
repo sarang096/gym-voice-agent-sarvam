@@ -45,12 +45,23 @@ export function Button({ variant, size, busy, className, children, disabled, typ
   );
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+/** error: what isn't right in this box. It takes the hint's place, and the cursor goes to the first box that has one. */
+export function Field({ label, hint, error, children }: { label: string; hint?: ReactNode; error?: string; children: ReactNode }) {
+  const ref = useRef<HTMLLabelElement>(null);
+  useEffect(() => {
+    if (error && !document.activeElement?.closest("[data-invalid]")) ref.current!.querySelector<HTMLElement>("input, select, textarea")?.focus();
+  }, [error]);
   return (
-    <label className="block">
+    <label ref={ref} className="block" data-invalid={error ? true : undefined}>
       <span className="mb-1.5 block text-sm font-medium">{label}</span>
       {children}
-      {hint && <span className="mt-1 block text-xs text-muted">{hint}</span>}
+      {error ? (
+        <span role="alert" className="mt-1 block text-xs text-bad">
+          {error}
+        </span>
+      ) : (
+        hint && <span className="mt-1 block text-xs text-muted">{hint}</span>
+      )}
     </label>
   );
 }
@@ -248,7 +259,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const show = useCallback((text: string, ok = true) => {
     const id = ++next.current;
     setToasts((t) => [...t, { id, text, ok }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4500);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ok ? 4500 : 8000); // a problem takes longer to read
   }, []);
   return (
     <ToastContext.Provider value={show}>

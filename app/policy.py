@@ -62,6 +62,24 @@ def _reached(db: Session, member: Member, **filters):
     return q.filter_by(**filters)
 
 
+def taken_care_of(db: Session, gym: Gym, now: datetime) -> set[int]:
+    """Who the owner doesn't have to call right now, for the list on the home page: a call is waiting, they were
+    contacted today or lately, or every try is used up. One query for the whole gym. check() still decides on each call."""
+    gap, today = now - timedelta(hours=gym.min_gap_hours), local(now, gym).date()
+    done, tries = set(), {}
+    for c, expiry in db.execute(select(Contact, Member.expiry_date).join(Member, Member.id == Contact.member_id).where(
+            Contact.gym_id == gym.id, Contact.purpose != "follow_up", or_(
+                Contact.status == "queued", Contact.for_expiry == Member.expiry_date, Contact.sent_at >= gap))):
+        if c.status == "queued":
+            done.add(c.member_id)
+        elif c.status not in NOT_COUNTED and c.sent_at:
+            if local(c.sent_at, gym).date() == today or (c.status != "no_answer" and c.sent_at > gap):
+                done.add(c.member_id)
+            if c.for_expiry == expiry and c.purpose in ("renewal", "joining"):
+                tries[c.member_id] = tries.get(c.member_id, 0) + 1
+    return done | {m for m, n in tries.items() if n >= gym.max_attempts}
+
+
 def check(db: Session, member: Member, channel: str, purpose: str, now: datetime) -> Decision:
     no = lambda code, wait=False, until=None: Decision(False, code, wait, until)
     gym = member.gym

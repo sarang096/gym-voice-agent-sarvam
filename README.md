@@ -2,13 +2,13 @@
 
 Many gyms on one platform. Each gym owner signs in with email and password (Supabase Auth), and sees only
 their own gym. The agent calls members whose plan is ending, and people who asked about joining. It has two
-channels: phone calls (Bolna) and WhatsApp. Every outbound contact goes through `app/policy.py`, and there is
+channels: phone calls (Sarvam) and WhatsApp. Every outbound contact goes through `app/policy.py`, and there is
 no way to force one past it.
 
 ## Run it on your laptop
 
     pip install -r requirements-dev.txt
-    cp .env.example .env          # then fill SUPABASE_URL, SUPABASE_ANON_KEY, TOOL_SECRET, BOLNA_WEBHOOK_SECRET
+    cp .env.example .env          # then fill SUPABASE_URL, SUPABASE_ANON_KEY, TOOL_SECRET, SARVAM_WEBHOOK_SECRET
     alembic upgrade head          # creates the tables
     cd web && npm install && npm run build && cd ..   # builds the website into web/dist
     uvicorn app.main:app --port 8000
@@ -19,8 +19,7 @@ instead of sending. Before turning it off, add only people who agreed to be cont
 To work on the website with instant reload, keep the API running and also run `npm run dev` in `web/`, then
 open http://localhost:5173. It passes `/api` calls to port 8000.
 
-A new owner signs up, then `POST /api/gym` creates their gym with six starter plans, one of them only for new
-members. `POST /api/gym/sample-members` fills an empty gym with made-up people to try things out.
+A new owner signs up, then `POST /api/gym` creates their gym with five starter plans. `POST /api/gym/sample-members` fills an empty gym with made-up people to try things out.
 
 Or run the production setup locally with Docker: `docker compose up --build`
 
@@ -34,7 +33,7 @@ Tests: `python -m pytest -q`
 3. **Sign-in:** copy the Project URL into `SUPABASE_URL`, and the anon or publishable key into `SUPABASE_ANON_KEY`.
    Both are public by design: the website needs them to show the login form.
 4. Authentication > URL Configuration: set the Site URL to where the website runs, and add it to the Redirect URLs
-   (for example `http://localhost:8000/**`). Password-reset emails link there.
+   (for example `http://localhost:8000/**`). Google and the confirm-your-email link send people back there.
 5. Only if your project still signs with the legacy JWT secret: copy it into `SUPABASE_JWT_SECRET`.
    New projects sign with asymmetric keys, which the backend fetches by itself.
 
@@ -50,7 +49,7 @@ React, Vite and Tailwind, in `web/`. FastAPI serves the built files, so there is
 | Page | What it's for |
 |---|---|
 | `/` | The landing page, with a sample call and a dashboard preview (both labelled as samples) |
-| `/signup`, `/login`, `/forgot-password` | Sign-in through Supabase |
+| `/signup`, `/login` | Sign-in through Supabase |
 | `/onboarding` | Name the gym, then start with sample members or an empty gym |
 | `/app` | Today at a glance: what needs the owner, how far calls get, who is due, the latest calls |
 | `/app/members` | Members, and people who want to join; open one to call now, record what happened at the desk, or change consent |
@@ -62,7 +61,13 @@ React, Vite and Tailwind, in `web/`. FastAPI serves the built files, so there is
 **Live updates:** the open dashboard keeps one WebSocket to `/api/live`. After every save, the backend sends "changed" to
 that gym's open pages, and they load their data again through the normal API (`app/updates.py`, `web/src/lib/live.ts`).
 If the connection drops, the pages ask every few seconds until it is back. A worker running as its own process can't
-reach the pages, so the statuses it sets show up within 30 seconds; results from Bolna's webhook are still instant.
+reach the pages, so the statuses it sets show up within 30 seconds; results from Sarvam's webhook are still instant.
+
+**Error messages:** the backend answers in whole sentences, and the website shows them as they are. A problem with a form
+comes back sorted by field, `{"detail": {"fields": {"phone": "Enter a 10-digit mobile number, ..."}}}`, and appears right
+under that box. Anything else is one sentence in `detail`. The wording is in `app/errors.py`, next to the rules in
+`app/routes.py`, and for signing in, in `web/src/lib/supabase.ts`. When the server, Sarvam or WhatsApp fails, the details
+go to the log and the owner reads only what it means for them (`errorText` in `web/src/lib/api.ts`, `why` in `format.ts`).
 
 The photos are from Unsplash: see `web/src/assets/photos/CREDITS.md`.
 
@@ -75,7 +80,7 @@ Another gym's member, campaign or offer answers 404, exactly like one that doesn
 - Opting out of one gym doesn't opt you out of the others. A STOP from a number that is no member anywhere
   blocks it for every gym.
 - All gyms share one WhatsApp number, so a reply goes to the gym that contacted that number last.
-- All gyms share one Bolna account: `MAX_CONCURRENT_CALLS` caps calls at once across the whole platform,
+- All gyms share one Sarvam account: `MAX_CONCURRENT_CALLS` caps calls at once across the whole platform,
   under each gym's own limit.
 - The migration turns on Row Level Security for every table, so nothing is readable through Supabase's
   public API with the anon key. Only this backend, which owns the tables, can read them.
@@ -87,8 +92,7 @@ Members page, or `POST /api/members` with `"status": "new"`. Their `plan_id` is 
 `expiry_date` is the day they asked. So the rules below work for them too: calls stop 7 days after they asked or
 after three tries, and a no settles it until they ask again.
 
-- Mark a plan as only for new members (`new_members_only`) and only these people are offered it. Members never hear
-  of it, on calls or in an OFFERS reply. Nobody can renew it: after it, the agent offers the regular plan closest in length.
+- They are offered the same plans as members.
 - They become a member when their plan is marked as paid, or when the owner records that they joined at the desk
   (`PATCH /api/members/{id}` with `"status": "active"`, the plan and its end date).
 - A campaign for them is `"segment": "new"`. Their calls have the purpose `joining`, and the agent gets `none` as
@@ -130,19 +134,41 @@ Opting out blocks all channels, is stored by phone number, and is undone only wh
 It triggers from a STOP or "don't call me" message, from the agent during a call, or from the call transcript.
 Something like "don't call me now, call tomorrow" in a message pauses the member until you release the hold.
 
-## Connect Bolna
+## Connect Sarvam
 
-1. Create an agent and paste in `agent/prompt.md`. The agent speaks English, so set Transcription to Deepgram
-   (Bolna's default English speech-to-text) and keep Bolna's default voice. Leave the optional Hand-in section empty.
-2. Add the three functions in `agent/functions.json`, with your backend's URL and `TOOL_SECRET`.
-3. Set the webhook to `https://YOUR-BACKEND/webhooks/bolna` with a custom header
-   `X-Webhook-Secret: <BOLNA_WEBHOOK_SECRET>`.
-4. Set the model's temperature to 0.3, because a higher one makes it invent offers. Set the total call timeout to
-   300 seconds, and the words needed to interrupt to 1. Turn on "Hangup using a prompt", paste in
-   `agent/hangup_prompt.md`, and don't allow interruption of the final message. Without a hang-up prompt the agent
-   can't end a call itself. Keep the agent to English: with Hindi switched on as well, one Hindi word makes Bolna
-   change to another voice and an older copy of the prompt in the middle of a call.
-5. Fill the `BOLNA_` values in `.env`. Leave Bolna's own auto-retry off, because it would skip these rules.
+The voice agent lives on Sarvam's website: what it says, its voice, functions and settings, the version in use and the phone
+number. This app only decides who is called and when, starts the call, and stores how it went. It never changes anything
+on Sarvam.
+
+1. Sign up at https://indus.sarvam.ai/samvaad and add credits.
+2. **Agent:** create it with `agent/sarvam.md` and test it in the browser. This works before you have a phone number.
+3. **Phone number:** Deploy > Phone Numbers > Add Connection. Rent a number from Sarvam (needs KYC), or connect an account
+   you already have, such as Plivo, Twilio, Exotel or Vobiz.
+4. **Deployment:** Deploy > Inbounds > Create Inbound, with the agent, its version and your number. Then pause it, so the
+   agent doesn't answer people who call the number. The app can still read it and call with it.
+5. **`.env`:** fill in `PUBLIC_URL`, `SARVAM_API_KEY` (Settings > API Key), `SARVAM_ORG_ID` and `SARVAM_WORKSPACE_ID` (in the
+   dashboard's address, or under Settings) and `SARVAM_DEPLOYMENT_ID` (on the deployment's page). Restart the app once.
+6. Set `MAX_CONCURRENT_CALLS` to what your plan allows. Pay as you go allows 4 calls at once, and Sarvam refuses more.
+
+From then on, everything about the agent happens on Sarvam's website:
+
+| To do this | Go here on Sarvam |
+|---|---|
+| Change what it says, its voice or a setting | Edit the agent, test it, **Commit agent**, then pick the new version in the deployment |
+| Go back to an older version | Pick the older version in the deployment |
+| Call from another number | Change the number in the deployment |
+| Listen to a call or see what went wrong | Monitor > Agent Analytics > Call Logs |
+
+Before every call the app looks up the deployment, so a change counts from the next call, with no restart.
+
+Calls to members start from this app, not from a campaign on Sarvam's website. Only the app knows who agreed to calls, who
+opted out and when each gym may call, and the agent's functions only work for a call the app started.
+
+There is no webhook to set up on Sarvam: the app sends its address along with every call. Sarvam doesn't sign the results
+of single calls, so each call also carries its own proof, made with `SARVAM_WEBHOOK_SECRET`. A result without it is refused.
+
+Sarvam reports a call only once, when it is over. Until the agent first uses one of its functions, the dashboard shows
+"Ringing". The transcript is in English, translated if someone spoke another language.
 
 The agent is told to offer the plans your rules pick, and to read out the other plans at full price only when asked.
 A plan marked off-peak is always described as "off-peak hours only". Put the hours in the plan's name, for example
@@ -154,7 +180,6 @@ price per month added, and the agent is told to add nothing. A new gym starts wi
 (`app/gyms.py`). Check them against the real gym, because the agent tells members what they say.
 
 Your backend needs a public HTTPS URL. While developing, use a tunnel such as ngrok.
-`python scripts/check_bolna_tools.py` checks the agent's function settings without placing a call.
 
 ## Connect WhatsApp (Meta Cloud API)
 
@@ -182,7 +207,7 @@ missing, Supabase isn't set, or the database isn't Postgres. `/docs` is switched
 
 **Monitoring:** point an uptime monitor at `/health/ready`. It fails if the database or the worker is down.
 
-**Keys:** `TOOL_SECRET` and `BOLNA_WEBHOOK_SECRET` are shared only with Bolna. Owners never see them.
+**Keys:** `TOOL_SECRET` is shared only with Sarvam, and `SARVAM_WEBHOOK_SECRET` with nobody. Owners never see them.
 
 ## Before calling real members
 
@@ -195,7 +220,7 @@ missing, Supabase isn't set, or the database isn't Postgres. `/docs` is switched
 
 ## How it recovers
 
-- **Webhook lost:** after 15 minutes the worker asks Bolna for the result itself.
+- **Webhook lost:** after 15 minutes the worker asks Sarvam for the result itself.
 - **Rate limit, bad key or empty balance:** sending on that channel stops and is retried after 10 minutes. No attempt is used up.
 - **Timeout while sending:** it may have gone out, so it counts and is not retried.
 - **Worker restarts:** the queue is in the database, so it continues where it stopped.

@@ -4,13 +4,14 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { ContactRow, isLive } from "../../components/calls";
 import { Meters } from "../../components/charts";
 import { Badge, Button, Card, Confirm, Empty, ErrorBox, Field, Loading, Modal, PageTitle, Stat, useToast } from "../../components/ui";
-import { api } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { dateTime, OUTCOME, utc, why } from "../../lib/format";
 import type { Campaign, CampaignDetail, CampaignPreview } from "../../lib/types";
 import { useData } from "../../lib/useData";
+import { useForm } from "../../lib/useForm";
 
-const YES = ["accepted", "frozen", "trainer_session", "renewed", "joined"];
+const YES = ["accepted", "renewed", "joined"];
 const CHANNELS = {
   voice: { label: "Phone calls", icon: Phone },
   whatsapp: { label: "WhatsApp", icon: MessageCircle },
@@ -119,36 +120,23 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
   const nameFor = (segment: string) => `${segment === "new" ? "Joining" : "Renewals"} ${today}`;
   const [form, setForm] = useState({ name: nameFor("both"), segment: "both", channel: "voice", runs_for_days: 3 });
   const [preview, setPreview] = useState<CampaignPreview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, fields, run } = useForm("name");
 
-  async function send(isPreview: boolean) {
-    setBusy(true);
-    setError("");
-    try {
-      const r = await api<CampaignPreview>("/campaigns", "POST", { ...form, preview: isPreview });
+  const send = (isPreview: boolean) =>
+    run(async () => {
+      const r = await api<CampaignPreview>("/campaigns", "POST", { ...form, name: form.name.trim(), preview: isPreview });
       if (isPreview) setPreview(r);
       else {
         toast(`Campaign started: ${r.contacting.length} ${r.contacting.length === 1 ? "person" : "people"} in the queue`);
         navigate(`/app/campaigns/${r.campaign_id}`);
       }
-    } catch (e) {
-      setError((e as Error).message);
-    }
-    setBusy(false);
-  }
+    });
 
   return (
     <Modal title={preview ? "Check the list" : "New campaign"} onClose={onClose}>
       {!preview ? (
-        <form
-          className="space-y-5"
-          onSubmit={(e) => {
-            e.preventDefault();
-            send(true);
-          }}
-        >
-          <Field label="Name">
+        <form className="space-y-5" onSubmit={send(true)}>
+          <Field label="Name" error={fields.name}>
             <input className="field" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
           </Field>
           <fieldset>
@@ -268,7 +256,7 @@ function NewCampaign({ onClose }: { onClose: () => void }) {
             <Button variant="ghost" onClick={() => setPreview(null)}>
               <ArrowLeft className="size-4" /> Back
             </Button>
-            <Button busy={busy} disabled={!preview.contacting.length} onClick={() => send(false)}>
+            <Button busy={busy} disabled={!preview.contacting.length} onClick={send(false)}>
               <Megaphone className="size-4" /> Start campaign
             </Button>
           </div>
@@ -355,7 +343,7 @@ export function CampaignPage() {
               toast(`Stopped. ${r.cancelled} waiting ${r.cancelled === 1 ? "call was" : "calls were"} cancelled.`);
               detail.reload();
             } catch (e) {
-              toast((e as Error).message, false);
+              toast(errorText(e), false);
             }
           }}
         >

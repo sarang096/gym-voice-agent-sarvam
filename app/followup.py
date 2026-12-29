@@ -17,16 +17,12 @@ def summary(db: Session, call: Contact) -> str:
     m = call.member
     offers = db.scalars(select(Offer).where(Offer.contact_id == call.id).order_by(Offer.final_price.desc())).all()
     accepted = next((o for o in offers if o.accepted_at), None)
-    if accepted and accepted.kind == "plan":
-        return f"You chose {accepted.description}. It starts once you pay at the gym"
-    if accepted and accepted.kind == "freeze":
-        return f"Your membership is frozen for 30 days and now ends on {m.expiry_date:%d %b %Y}"
     if accepted:
-        return "Your free personal training session is noted, and the gym will confirm the time"
+        return f"You chose {accepted.description}. It starts once you pay at the gym"
     if call.outcome == "callback":
         return "We'll call you again on the day you asked for"
     if offers:  # a plan can be offered twice, the second time with a discount: the lower price is the one that counts
-        lowest = {(o.kind, o.plan_id): o.description for o in offers}
+        lowest = {o.plan_id: o.description for o in offers}
         return "Here is what we can offer you: " + "; ".join(sorted(lowest.values()))
     if m.status == "new":
         return "You asked about joining, and the front desk can answer anything else"

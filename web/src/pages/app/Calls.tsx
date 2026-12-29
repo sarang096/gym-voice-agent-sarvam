@@ -10,7 +10,7 @@ type Filter = "all" | "live" | "done" | "missed" | "waiting";
 
 const TEST: Record<Filter, (c: Contact) => boolean> = {
   all: () => true,
-  live: (c) => isLive(c) || (c.channel === "voice" && c.status === "ended"),
+  live: isLive,
   done: (c) => c.status === "completed" || (c.channel === "whatsapp" && c.status === "sent"),
   missed: (c) => ["no_answer", "failed", "not_sent"].includes(c.status),
   waiting: (c) => c.status === "queued",

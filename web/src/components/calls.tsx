@@ -29,7 +29,7 @@ export function OutcomeBadge({ outcome }: { outcome: string | null }) {
   return <Badge tone={tone}>{label}</Badge>;
 }
 
-/** Bolna sends "assistant: …" and "user: …" lines; show them as a chat. */
+/** A transcript is "assistant: …" and "user: …" lines; show them as a chat. */
 export function Transcript({ text }: { text: string }) {
   if (text === "[deleted]") return <p className="text-sm text-muted">This transcript was deleted after the retention period.</p>;
   const lines = text
@@ -102,7 +102,7 @@ export function ContactRow({ c, showMember = true }: { c: Contact; showMember?: 
           <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
             <OutcomeBadge outcome={c.outcome} />
             {/* once there's a result it says more than "Completed"; a call still going keeps its live badge */}
-            {(!c.outcome || live || c.status === "ended") && <StatusBadge status={c.status} channel={c.channel} />}
+            {(!c.outcome || live) && <StatusBadge status={c.status} channel={c.channel} />}
           </div>
           {c.transcript ? (
             <button

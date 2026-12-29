@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import dumbbell from "../../assets/photos/dumbbell.webp";
 import { Badge, Button, Card, Confirm, Empty, ErrorBox, Loading, PageTitle, useToast } from "../../components/ui";
-import { api } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { dateTime, day, money } from "../../lib/format";
 import type { Attention as Data, Member } from "../../lib/types";
@@ -97,7 +97,7 @@ export default function Attention() {
                         toast(`${m.name} can be called again`);
                         data.reload();
                       } catch (e) {
-                        toast((e as Error).message, false);
+                        toast(errorText(e), false);
                       }
                       setBusy(null);
                     }}
@@ -144,7 +144,7 @@ export default function Attention() {
               toast(`${m.name} is paid up until ${day(m.expiry_date)}`);
               data.reload();
             } catch (e) {
-              toast((e as Error).message, false);
+              toast(errorText(e), false);
             }
           }}
         >

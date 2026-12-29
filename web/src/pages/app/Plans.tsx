@@ -1,10 +1,11 @@
 import { Pencil, Plus } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { Badge, Button, Check, ErrorBox, Field, Loading, Modal, PageTitle, useToast } from "../../components/ui";
 import { api } from "../../lib/api";
 import { money } from "../../lib/format";
 import type { Plan } from "../../lib/types";
 import { useData } from "../../lib/useData";
+import { useForm } from "../../lib/useForm";
 
 type Draft = Omit<Plan, "id">;
 const MAX_DESCRIPTION = 600; // the API's limit
@@ -16,7 +17,6 @@ const BLANK: Draft = {
   max_discount_pct: 10,
   description:
     "Full use of the gym. There are dumbbells, barbells, squat racks, weight machines, treadmills and cycles. A trainer is on the floor to help with your form and your workout plan. Lockers and drinking water are included.",
-  new_members_only: false,
 };
 
 export default function Plans() {
@@ -52,7 +52,6 @@ export default function Plans() {
               </p>
               <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted">
                 <span className="mr-auto">≈ {money(Math.round((p.price / p.duration_days) * 30))} a month</span>
-                {p.new_members_only && <Badge tone="accent">New members</Badge>}
                 {p.off_peak && <Badge tone="info">Off-peak</Badge>}
               </div>
               <p className="mt-5 line-clamp-5 text-sm whitespace-pre-line">
@@ -67,7 +66,6 @@ export default function Plans() {
                 ) : (
                   "Always offered at full price."
                 )}
-                {p.new_members_only && " Only for people who want to join. After it, they move to a regular plan."}
               </p>
               <Button size="sm" variant="secondary" className="mt-5 self-start" onClick={() => setEditing(p)}>
                 <Pencil className="size-3.5" /> Edit
@@ -95,50 +93,41 @@ export default function Plans() {
 function PlanForm({ plan, onClose, onSaved }: { plan: Plan | null; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const [form, setForm] = useState<Draft>({ ...BLANK, ...plan });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, fields, run } = useForm("name", "price", "duration_days", "description", "max_discount_pct");
   const set = (patch: Partial<Draft>) => setForm((f) => ({ ...f, ...patch }));
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const body = { name: form.name.trim(), price: form.price, duration_days: form.duration_days, off_peak: form.off_peak, max_discount_pct: form.max_discount_pct, description: form.description.trim(), new_members_only: form.new_members_only };
-      await (plan ? api(`/plans/${plan.id}`, "PATCH", body) : api("/plans", "POST", body));
-      toast(plan ? "Plan saved" : "Plan added");
-      onSaved();
-    } catch (err) {
-      setError((err as Error).message);
-    }
-    setBusy(false);
-  }
+  const submit = run(async () => {
+    const body = { name: form.name.trim(), price: form.price, duration_days: form.duration_days, off_peak: form.off_peak, max_discount_pct: form.max_discount_pct, description: form.description.trim() };
+    await (plan ? api(`/plans/${plan.id}`, "PATCH", body) : api("/plans", "POST", body));
+    toast(plan ? "Plan saved" : "Plan added");
+    onSaved();
+  });
 
   return (
     <Modal title={plan ? "Edit plan" : "Add plan"} onClose={onClose}>
       <form onSubmit={submit} className="space-y-4">
-        <Field label="Name" hint="The agent says this name on calls.">
+        <Field label="Name" hint="The agent says this name on calls." error={fields.name}>
           <input className="field" required autoFocus value={form.name} onChange={(e) => set({ name: e.target.value })} />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Price (₹)">
+          <Field label="Price (₹)" error={fields.price}>
             <input className="field" type="number" min={0} required value={form.price} onChange={(e) => set({ price: Number(e.target.value) })} />
           </Field>
-          <Field label="Length (days)">
+          <Field label="Length (days)" error={fields.duration_days}>
             <input className="field" type="number" min={1} required value={form.duration_days} onChange={(e) => set({ duration_days: Number(e.target.value) })} />
           </Field>
         </div>
         <Field
           label="Description"
           hint={`When a member asks the agent to explain this plan, it answers from this and adds nothing. Keep only what's true for your gym, and leave the price out: the agent already knows it. ${MAX_DESCRIPTION - form.description.length} characters left.`}
+          error={fields.description}
         >
           <textarea className="field" rows={6} maxLength={MAX_DESCRIPTION} value={form.description} onChange={(e) => set({ description: e.target.value })} />
         </Field>
-        <Field label="Biggest discount the agent may give (%)" hint="0 means always full price.">
+        <Field label="Biggest discount the agent may give (%)" hint="0 means always full price." error={fields.max_discount_pct}>
           <input className="field" type="number" min={0} max={100} value={form.max_discount_pct} onChange={(e) => set({ max_discount_pct: Number(e.target.value) })} />
         </Field>
         <Check label="Off-peak plan (offered first to members who say it's too expensive)" checked={form.off_peak} onChange={(v) => set({ off_peak: v })} />
-        <Check label="Only for new members (offered to people who want to join, never to members)" checked={form.new_members_only} onChange={(v) => set({ new_members_only: v })} />
         {error && <ErrorBox>{error}</ErrorBox>}
         <div className="flex justify-end gap-3 pt-2">
           <Button variant="secondary" onClick={onClose}>

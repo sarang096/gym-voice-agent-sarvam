@@ -12,6 +12,8 @@ STOP_WORDS = {"stop", "unsubscribe", "optout", "opt out", "dnd", "band karo", "b
 
 PHRASES = re.compile(
     r"(?:\b(?:do not|don'?t|dont|never|stop|quit)\s+(?:ever\s+)?(?:call|calling|contact|contacting|message|messaging|msg|text|texting|disturb|disturbing|phone|phoning|ring)\b)"
+    # Sarvam's transcripts are in English, and "call mat karo" can come back as "don't make a call"
+    r"|(?:\b(?:do not|don'?t|dont|never|stop|quit)\s+(?:make|making|give|giving|send|sending)\s+(?:\w+\s+){0,3}?(?:calls?|messages?|msgs?|texts?)\b)"
     r"|(?:\bremove (?:me|my (?:number|name))\b)|(?:\btake me off\b)"
     r"|(?:\b(?:call|phone|msg|message|contact|disturb)\s+(?:mat|na|nahi|nahin)\s+(?:kar|kijiye|karo|karna|karein|kariye)\w*)"
     r"|(?:\bmat\s+(?:call|phone|msg|message|contact|disturb)\b)"

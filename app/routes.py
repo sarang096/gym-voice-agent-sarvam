@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from collections import Counter
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -10,19 +11,20 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse
 from pydantic import AfterValidator, BaseModel, Field, field_validator
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from . import calls, gyms, inbound, optout, policy, security
+from . import calls, errors, gyms, inbound, optout, policy, security
+from .channels import sarvam
 from .config import settings
-from .dispatcher import LIVE, enqueue
-from .models import (Campaign, Contact, Gym, GymUser, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
+from .dispatcher import LIVE, enqueue, live_calls
+from .models import (Campaign, Contact, Gym, GymOwner, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
                      locked, new_id, utcnow)
 from .offers import accept, describe, explain, explain_offer, mark_paid, offer_for_plan, offers_for, other_plans
 
 log = logging.getLogger("tools")
-AGREED = ("accepted", "frozen", "trainer_session")  # said yes on the call
-SAID_YES = (*AGREED, "renewed", "joined")
+EMAIL = re.compile(r"[^@\s]+@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]", re.I)  # "name@f" is not one
+SAID_YES = ("accepted", "renewed", "joined")
 
 
 def get_db():
@@ -37,9 +39,9 @@ ChannelChoice = Literal["auto", "voice", "whatsapp"]
 
 def current_gym(user: security.User = Depends(security.owner), db: Session = Depends(get_db)) -> Gym:
     """The gym of whoever is signed in. Every owner endpoint filters by it."""
-    link = db.get(GymUser, user.id)
+    link = db.get(GymOwner, user.id)
     if not link:
-        raise HTTPException(403, "no_gym")  # signed up, but hasn't created their gym yet
+        raise HTTPException(403, "Set up your gym first.")  # signed up, but hasn't created it yet
     return db.get(Gym, link.gym_id)
 
 
@@ -47,7 +49,7 @@ def find(db: Session, model, key, gym: Gym):
     """Another gym's row looks exactly like a missing one."""
     row = db.get(model, key)
     if not row or row.gym_id != gym.id:
-        raise HTTPException(404, f"{model.__name__} not found")
+        raise HTTPException(404, f"We couldn't find that {model.__name__.lower()}.")
     return row
 
 
@@ -58,11 +60,32 @@ def _timezones() -> frozenset[str]:
 
 def _real_timezone(v: str) -> str:
     if v not in _timezones():
-        raise ValueError("Unknown timezone, use a name like Asia/Kolkata")
+        raise ValueError("Choose a timezone from the list, such as Asia/Kolkata.")
+    return v
+
+
+def _phone(v: str) -> str:
+    """Every number is kept as +919876543210. Ten digits, with or without 0 or 91 in front, are an Indian number."""
+    # The \u codes are long dashes, and invisible characters that come along when a number is copied from WhatsApp
+    v = re.sub(r"[\s().\-\u200b-\u2015\u202a-\u202e\u2066-\u2069]", "", v)
+    v = re.sub("^00", "+", v)
+    if indian := re.fullmatch(r"(?:\+?91|0)?([1-9][0-9]{9})", v):
+        return f"+91{indian[1]}"
+    if not re.fullmatch(r"\+(?!91)[1-9][0-9]{7,14}", v):
+        raise ValueError("Enter a 10-digit mobile number, such as 98765 43210. For another country, start with + and "
+                         "the country code.")
+    return v
+
+
+def _full_year(v: date) -> date:
+    if not 2000 <= v.year < 2200:  # typing 26 into a browser's date box gives the year 0026
+        raise ValueError("Check the end date, and write the year in full, such as 2027.")
     return v
 
 
 Timezone = Annotated[str, AfterValidator(_real_timezone)]
+Phone = Annotated[str, AfterValidator(_phone)]
+Day = Annotated[date, AfterValidator(_full_year)]
 
 
 class NewGym(BaseModel):
@@ -87,17 +110,17 @@ class GymChange(BaseModel):
     @classmethod
     def weekdays(cls, v: list[int] | None) -> list[int] | None:
         if v is not None and not (v and all(0 <= d <= 6 for d in v)):
-            raise ValueError("Pick at least one day, from 0 (Monday) to 6 (Sunday)")
+            raise ValueError("Pick at least one day.")  # 0 is Monday and 6 is Sunday
         return v
 
 
 class NewMember(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$", examples=["+919876543210"])
+    phone: Phone = Field(examples=["+919876543210"])
     plan_id: int  # for someone new: the plan to offer them first
     status: Literal["active", "new"] = "active"  # new: they asked about joining
-    expiry_date: date | None = None  # for someone new: the day they asked, today if left out
-    visits_last_30_days: int = Field(0, ge=0)
+    expiry_date: Day | None = None  # for someone new: the day they asked, today if left out
+    visits_last_30_days: int = Field(0, ge=0, le=60)
     language: str = "english"
     consent_voice: bool = False
     consent_whatsapp: bool = False
@@ -106,8 +129,8 @@ class NewMember(BaseModel):
 class MemberChange(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=120)
     plan_id: int | None = None
-    expiry_date: date | None = None
-    visits_last_30_days: int | None = Field(None, ge=0)
+    expiry_date: Day | None = None
+    visits_last_30_days: int | None = Field(None, ge=0, le=60)
     language: str | None = None
     status: Literal["active", "left"] | None = None
     consent_voice: bool | None = None
@@ -116,26 +139,24 @@ class MemberChange(BaseModel):
 
 class NewPlan(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    price: int = Field(ge=0)
-    duration_days: int = Field(ge=1)
+    price: int = Field(ge=0, le=10_000_000)
+    duration_days: int = Field(ge=1, le=36_500)  # a lifetime plan is 100 years
     off_peak: bool = False
     max_discount_pct: int = Field(0, ge=0, le=100)
     description: str = Field("", max_length=600)  # read out on calls, so it has to stay short
-    new_members_only: bool = False
 
 
 class PlanChange(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=80)
-    price: int | None = Field(None, ge=0)
-    duration_days: int | None = Field(None, ge=1)
+    price: int | None = Field(None, ge=0, le=10_000_000)
+    duration_days: int | None = Field(None, ge=1, le=36_500)
     off_peak: bool | None = None
     max_discount_pct: int | None = Field(None, ge=0, le=100)
     description: str | None = Field(None, max_length=600)
-    new_members_only: bool | None = None
 
 
 class NewCampaign(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=80)
     channel: ChannelChoice = "voice"
     segment: Literal["expiring", "expired", "both", "new"] = "both"  # both: expiring and expired
     runs_for_days: int = Field(3, ge=1, le=14)
@@ -155,11 +176,11 @@ def gym_view(g: Gym) -> dict:
             "max_concurrent_calls": g.max_concurrent_calls, "platform_max_concurrent_calls": settings.max_concurrent_calls}
 
 
-def member_view(db: Session, m: Member) -> dict:
+def member_view(db: Session, m: Member, opted_out: bool | None = None) -> dict:
     return {"id": m.id, "name": m.name, "phone": m.phone, "plan_id": m.plan_id, "plan": m.plan.name,
             "expiry_date": m.expiry_date, "visits_last_30_days": m.visits_last_30_days, "language": m.language,
             "status": m.status, "consent_voice": m.consent_voice, "consent_whatsapp": m.consent_whatsapp,
-            "opted_out": policy.is_suppressed(db, m.gym_id, m.phone), "on_hold": m.on_hold_reason,
+            "opted_out": policy.is_suppressed(db, m.gym_id, m.phone) if opted_out is None else opted_out, "on_hold": m.on_hold_reason,
             "settled": m.closed_reason if m.closed_for_expiry == m.expiry_date else None}
 
 
@@ -170,7 +191,7 @@ def contact_view(c: Contact) -> dict:
 
 def plan_view(p: Plan) -> dict:
     return {k: getattr(p, k) for k in ("id", "name", "price", "duration_days", "off_peak", "max_discount_pct",
-                                       "description", "new_members_only")}
+                                       "description")}
 
 
 def unpaid_offers(gym: Gym):
@@ -178,7 +199,7 @@ def unpaid_offers(gym: Gym):
     have said no since."""
     return (select(Offer, Member.name).join(Member, Member.id == Offer.member_id)
             .join(Contact, Contact.id == Offer.contact_id)
-            .where(Offer.gym_id == gym.id, Offer.kind == "plan", Offer.accepted_at.is_not(None), Offer.paid_at.is_(None),
+            .where(Offer.gym_id == gym.id, Offer.accepted_at.is_not(None), Offer.paid_at.is_(None),
                    Member.expiry_date == Contact.for_expiry,
                    func.coalesce(Member.closed_reason, "").not_in(("declined", "moved_away"))))
 
@@ -198,7 +219,7 @@ def public_config():
 
 @owner.get("/me")
 def me(user: security.User = Depends(security.owner), db: Session = Depends(get_db)):
-    link = db.get(GymUser, user.id)
+    link = db.get(GymOwner, user.id)
     return {"user": {"id": user.id, "email": user.email},
             "gym": gym_view(db.get(Gym, link.gym_id)) if link else None, "role": link.role if link else None,
             "dry_run": settings.dry_run}  # the website shows a "practice mode" banner
@@ -207,8 +228,11 @@ def me(user: security.User = Depends(security.owner), db: Session = Depends(get_
 @owner.post("/gym", status_code=201)
 def create_gym(body: NewGym, user: security.User = Depends(security.owner), db: Session = Depends(get_db)):
     """Right after sign-up: the new owner names their gym. It starts with a set of plans."""
-    if db.get(GymUser, user.id):
-        raise HTTPException(409, "You already have a gym")
+    if db.get(GymOwner, user.id):
+        raise HTTPException(409, "You already have a gym. Refresh the page to open it.")
+    if not EMAIL.fullmatch(user.email):  # the website checks this too, but an account can be made without it
+        raise HTTPException(403, "Your account's email address isn't complete. Sign out, then create an account with your "
+                                 "real email.")
     gym = gyms.create_gym(db, user.id, user.email, body.name, timezone=body.timezone)
     db.commit()
     return gym_view(gym)
@@ -226,9 +250,10 @@ def change_gym(body: GymChange, gym: Gym = Depends(current_gym), db: Session = D
         changes["allowed_weekdays"] = ",".join(str(d) for d in sorted(set(changes["allowed_weekdays"])))
     start, end = changes.get("call_start_hour", gym.call_start_hour), changes.get("call_end_hour", gym.call_end_hour)
     if start >= end:
-        raise HTTPException(422, "Calls must start before they end")
+        raise errors.on_field(422, "call_end_hour", "“Until” has to be later than “From”.")
     if changes.get("max_concurrent_calls", 0) > settings.max_concurrent_calls:
-        raise HTTPException(422, f"At most {settings.max_concurrent_calls} calls at once")
+        raise errors.on_field(422, "max_concurrent_calls", "The number of calls at the same time can't be more than "
+                                                           f"{settings.max_concurrent_calls}.")
     for field, value in changes.items():
         setattr(gym, field, value)
     db.commit()
@@ -239,7 +264,7 @@ def change_gym(body: GymChange, gym: Gym = Depends(current_gym), db: Session = D
 def sample_members(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     """Fills an empty gym with made-up members, to try the dashboard out."""
     if db.scalar(select(Member.id).where(Member.gym_id == gym.id).limit(1)):
-        raise HTTPException(409, "Sample members can only be added to an empty gym")
+        raise HTTPException(409, "Sample members can only be added while your gym is empty.")
     added = gyms.add_sample_members(db, gym)
     db.commit()
     return {"added": added}
@@ -250,9 +275,9 @@ def sample_members(gym: Gym = Depends(current_gym), db: Session = Depends(get_db
 def add_member(body: NewMember, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     find(db, Plan, body.plan_id, gym)
     if body.status == "active" and not body.expiry_date:
-        raise HTTPException(422, "Give the date their plan ends")
-    if db.scalar(select(Member).where(Member.gym_id == gym.id, Member.phone == body.phone)):
-        raise HTTPException(409, "Someone with this phone number is already on your list")
+        raise errors.on_field(422, "expiry_date", "Choose the date their plan ends.")
+    if taken := db.scalar(select(Member).where(Member.gym_id == gym.id, Member.phone == body.phone)):
+        raise errors.on_field(409, "phone", f"{taken.name} is already on your list with this number.")
     today = policy.local(utcnow(), gym).date()
     m = Member(gym_id=gym.id, **{**body.model_dump(), "expiry_date": body.expiry_date or today})
     db.add(m)
@@ -270,7 +295,9 @@ def list_members(q: str = "", limit: int = Query(200, ge=1, le=500), offset: int
     if q.strip():
         query = query.where(or_(Member.name.ilike(f"%{q.strip()}%"), Member.phone.contains(q.strip())))
     rows = db.scalars(query.order_by(Member.expiry_date, Member.id).limit(limit).offset(offset))
-    return [member_view(db, m) for m in rows]
+    done = policy.taken_care_of(db, gym, utcnow())
+    out = set(db.scalars(select(Suppression.phone).where(or_(Suppression.gym_id == gym.id, Suppression.gym_id.is_(None)))))
+    return [{**member_view(db, m, m.phone in out), "taken_care_of": m.id in done} for m in rows]
 
 
 @owner.get("/members/{member_id}")
@@ -284,7 +311,7 @@ def change_member(member_id: int, body: MemberChange, gym: Gym = Depends(current
     there, send status "active" with their plan and its expiry_date. When they ask again, send today's date."""
     m, changes = find(db, Member, member_id, gym), body.model_dump(exclude_none=True)
     if m.status == "new" and changes.get("status") == "active" and "expiry_date" not in changes:
-        raise HTTPException(422, "Give the date their first plan ends")
+        raise errors.on_field(422, "expiry_date", "Choose the date their first plan ends.")
     if m.status == "new" and "expiry_date" in changes:
         m.closed_for_expiry = m.closed_reason = None  # an earlier no doesn't count any more, even one from today
     if "plan_id" in changes:
@@ -324,15 +351,21 @@ def owner_opt_out(member_id: int, gym: Gym = Depends(current_gym), db: Session =
 
 @owner.post("/members/{member_id}/left")
 def member_left(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
-    """A member left, or someone new decided not to join. They stay on the list, and can ask again later."""
+    """Someone new decided not to join: they stay on the list, and can ask again later. A member who left is removed
+    with their calls, offers and messages, so the number is free for someone else. The do-not-contact list and the
+    record of permissions are kept by phone number, so removing someone never undoes a "don't call me"."""
     m = find(db, Member, member_id, gym)
     if m.status == "new":
         optout.close_renewal(db, m, "declined")
-    else:
-        m.status = "left"
-        optout.cancel_queued(db, m.id, "member_left")
+        db.commit()
+        return member_view(db, m)
+    db.scalar(locked(select(Member).where(Member.id == m.id)))  # so no call can start while we look
+    if live_calls(db, utcnow(), member_id=m.id):
+        raise HTTPException(409, f"{m.name} is on a call right now. Try again when it's over.")
+    for table in (Offer, Contact, InboundMessage):  # offers first, because they point to a call
+        db.execute(delete(table).where(table.member_id == m.id))
+    db.delete(m)
     db.commit()
-    return member_view(db, m)
 
 
 @owner.post("/members/{member_id}/release-hold")
@@ -372,7 +405,7 @@ def offer_paid(offer_id: str, gym: Gym = Depends(current_gym), db: Session = Dep
     """The plan only starts once the gym has the money."""
     offer = db.scalar(select(Offer).where(Offer.id == offer_id, Offer.gym_id == gym.id).with_for_update())
     if not offer:
-        raise HTTPException(404, "Offer not found")
+        raise HTTPException(404, "We couldn't find that offer.")
     if problem := mark_paid(db, offer, utcnow()):
         raise HTTPException(409, problem)
     m = db.get(Member, offer.member_id)
@@ -514,7 +547,7 @@ def needs_attention(gym: Gym = Depends(current_gym), db: Session = Depends(get_d
                                 for i in recent]}
 
 
-# ------------------------------------------------ functions Bolna calls mid-call
+# --------------------------------------------- functions the agent calls mid-call
 tools = APIRouter(prefix="/tools", dependencies=[Depends(security.tool)], tags=["agent tools"])
 
 
@@ -542,6 +575,8 @@ def current_call(db: Session, contact_id: str) -> Contact:
         raise HTTPException(404, "Contact not found")
     if c.channel != "voice" or not c.sent_at or utcnow() - c.sent_at > timedelta(hours=1):
         raise HTTPException(409, "This call is no longer active")
+    if c.status == "sent":  # Sarvam only reports a call when it is over, but the agent asking means they are talking
+        c.status = "in_progress"
     return c
 
 
@@ -549,19 +584,17 @@ def current_call(db: Session, contact_id: str) -> Contact:
 def get_eligible_offers(body: OffersIn, db: Session = Depends(get_db)):
     c = current_call(db, body.contact_id)
     if policy.is_suppressed(db, c.gym_id, c.member.phone):
-        return {"offers": [], "say": "They opted out. Do not offer anything. Say goodbye."}
+        return {"offers": [], "other_plans": [], "say": "They opted out. Do not offer anything. Say goodbye."}
     c.reason = body.reason
     offers = offers_for(db, c, body.reason, utcnow())
     others = other_plans(db, c.member, offers)
-    used_up = c.member.status != "new" and c.member.plan.new_members_only
     db.commit()
     return {"offers": [{"offer_id": o.id, "description": o.description, "details": explain_offer(o)} for o in offers],
             "other_plans": [{"offer_id": f"plan-{p.id}", "description": describe(p), "details": explain(p)}
                             for p in others],
-            "say": ("Their current plan was for new members only, so they can't take it again. " if used_up else "")
-                   + "Offer the first one. Mention the second only if they refuse the first. Use other_plans only if they "
+            "say": "Offer the first one. Mention the second only if they refuse the first. Use other_plans only if they "
                    "ask about another plan or what else there is. A plan is at full price unless it says how much is off. "
-                   "If a plan says off-peak hours only or first plan only, tell them before they agree. Use details only "
+                   "If a plan says off-peak hours only, tell them before they agree. Use details only "
                    "when they ask you to explain a plan or what it includes, and add nothing to them. "
                    + ("There is no bigger discount than this." if body.reason == "price" else
                       "If they ask for a lower price, call this again with reason price.")}
@@ -579,7 +612,7 @@ def accept_offer(body: AcceptIn, db: Session = Depends(get_db)):
     if db.scalar(select(func.count(Offer.id)).where(Offer.contact_id == c.id, Offer.accepted_at.is_not(None))):
         return {"ok": False, "say": "Another offer was already accepted on this call."}
     result = accept(db, offer, now)
-    c.outcome = {"plan": "accepted", "freeze": "frozen", "trainer_session": "trainer_session"}[offer.kind]
+    c.outcome = "accepted"
     db.commit()
     return {"ok": True, "say": result}
 
@@ -588,7 +621,7 @@ def accept_offer(body: AcceptIn, db: Session = Depends(get_db)):
 def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
     c = current_call(db, body.contact_id)
     m, say = c.member, "Saved. Thank them and end the call."
-    if c.outcome in AGREED and body.outcome in ("declined", "moved_away", "undecided"):
+    if c.outcome == "accepted" and body.outcome in ("declined", "moved_away", "undecided"):
         return {"ok": True, "say": say}  # the agent logging a finished call; their yes stands
     if body.outcome == "do_not_contact":
         optout.opt_out(db, m, "voice")
@@ -618,7 +651,7 @@ def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
         if inbound.request_callback(db, m, when) != "ok":
             return {"ok": False, "say": "We can't schedule another call. Tell them they can message or visit the gym."}
         say = f"Confirm we'll call on {day:%d %B}, then end the call."
-    if c.outcome not in AGREED:
+    if c.outcome != "accepted":
         c.outcome = body.outcome
     c.reason = body.reason or c.reason
     db.commit()
@@ -629,9 +662,9 @@ def log_outcome(body: OutcomeIn, db: Session = Depends(get_db)):
 hooks = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 
-@hooks.post("/bolna", dependencies=[Depends(security.bolna)])
-def bolna_webhook(p: dict, db: Session = Depends(get_db)):
-    known = calls.apply_update(db, p)
+@hooks.post("/sarvam")
+def sarvam_webhook(p: dict, db: Session = Depends(get_db)):
+    known = calls.apply_result(db, security.sarvam(p), **sarvam.from_webhook(p))
     db.commit()
     return {"ok": True} if known else {"ignored": True}
 

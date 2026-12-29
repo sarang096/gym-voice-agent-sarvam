@@ -4,9 +4,10 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import logs, updates
+from . import errors, logs, updates
 from .config import settings
 from .dispatcher import run_worker
 from .models import Heartbeat, SessionLocal, utcnow
@@ -35,6 +36,7 @@ app.include_router(owner)
 app.include_router(tools)
 app.include_router(hooks)
 app.include_router(updates.router)
+app.add_exception_handler(RequestValidationError, errors.wrong_input)
 
 
 @app.middleware("http")
@@ -74,7 +76,7 @@ def website(path: str):
     """Every page of the website is index.html; the browser shows the right one.
     The page holds no data: it signs in with Supabase and then calls /api."""
     if path.split("/", 1)[0] in NOT_PAGES:
-        raise HTTPException(404, "Not found")
+        raise HTTPException(404, "There's nothing at this address.")
     if not (WEB / "index.html").is_file():
         return PlainTextResponse("The website isn't built yet. Run: cd web && npm install && npm run build", 503)
     file = (WEB / path).resolve()

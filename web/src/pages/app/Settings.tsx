@@ -1,10 +1,11 @@
 import { LogOut, Save } from "lucide-react";
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Button, Card, ErrorBox, Field, PageTitle, useToast } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { hour, WEEKDAYS } from "../../lib/format";
 import type { Gym } from "../../lib/types";
+import { useForm } from "../../lib/useForm";
 
 function Block({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
   return (
@@ -35,25 +36,16 @@ export default function Settings() {
     return all.includes(gym.timezone) ? all : [gym.timezone, ...all];
   }, [gym.timezone]);
   const [form, setForm] = useState<Gym>(gym);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, fields, run } = useForm("name", "timezone", "call_start_hour", "call_end_hour", "max_concurrent_calls", ...NUMBERS.map(([key]) => key));
   const set = (patch: Partial<Gym>) => setForm((f) => ({ ...f, ...patch }));
   const changed = JSON.stringify(form) !== JSON.stringify(gym);
 
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const { id: _id, platform_max_concurrent_calls: _max, ...body } = form;
-      await api("/gym", "PATCH", { ...body, name: body.name.trim() });
-      await refreshMe();
-      toast("Settings saved");
-    } catch (err) {
-      setError((err as Error).message);
-    }
-    setBusy(false);
-  }
+  const save = run(async () => {
+    const { id: _id, platform_max_concurrent_calls: _max, ...body } = form;
+    await api("/gym", "PATCH", { ...body, name: body.name.trim() });
+    await refreshMe();
+    toast("Settings saved");
+  });
 
   return (
     <form onSubmit={save}>
@@ -75,10 +67,10 @@ export default function Settings() {
 
       <div className="space-y-4">
         <Block title="Your gym" hint="The agent says the name on every call.">
-          <Field label="Gym name">
+          <Field label="Gym name" error={fields.name}>
             <input className="field" required minLength={2} maxLength={80} value={form.name} onChange={(e) => set({ name: e.target.value })} />
           </Field>
-          <Field label="Timezone" hint="Calling hours and dates follow this clock.">
+          <Field label="Timezone" hint="Calling hours and dates follow this clock." error={fields.timezone}>
             <select className="field" value={form.timezone} onChange={(e) => set({ timezone: e.target.value })}>
               {zones.map((z) => (
                 <option key={z} value={z}>
@@ -91,7 +83,7 @@ export default function Settings() {
 
         <Block title="Calling hours" hint="Nothing goes out outside these. Waiting calls go out when the hours open.">
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="From">
+            <Field label="From" error={fields.call_start_hour}>
               <select className="field" value={form.call_start_hour} onChange={(e) => set({ call_start_hour: Number(e.target.value) })}>
                 {Array.from({ length: 24 }, (_, h) => (
                   <option key={h} value={h}>
@@ -100,7 +92,7 @@ export default function Settings() {
                 ))}
               </select>
             </Field>
-            <Field label="Until">
+            <Field label="Until" error={fields.call_end_hour}>
               <select className="field" value={form.call_end_hour} onChange={(e) => set({ call_end_hour: Number(e.target.value) })}>
                 {Array.from({ length: 24 }, (_, i) => i + 1).map((h) => (
                   <option key={h} value={h} disabled={h <= form.call_start_hour}>
@@ -139,7 +131,7 @@ export default function Settings() {
         <Block title="Contact rules" hint="Limits that keep the calls polite. They apply to every campaign.">
           <div className="grid gap-4 sm:grid-cols-2">
             {NUMBERS.map(([key, label, hint, min, max]) => (
-              <Field key={key} label={label} hint={hint}>
+              <Field key={key} label={label} hint={hint} error={fields[key]}>
                 <input
                   className="field"
                   type="number"
@@ -151,7 +143,7 @@ export default function Settings() {
                 />
               </Field>
             ))}
-            <Field label="Calls at the same time" hint={`Up to ${gym.platform_max_concurrent_calls}, shared by the whole platform.`}>
+            <Field label="Calls at the same time" hint={`Up to ${gym.platform_max_concurrent_calls}, shared by the whole platform.`} error={fields.max_concurrent_calls}>
               <input
                 className="field"
                 type="number"

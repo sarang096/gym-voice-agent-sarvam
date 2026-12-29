@@ -1,11 +1,13 @@
 import { type ReactNode } from "react";
 import photo from "../assets/photos/signin.webp";
+import { UNREACHABLE } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Logo } from "./Logo";
+import { ErrorBox } from "./ui";
 
 /** Sign-in pages: the form on one side, the gym floor on the other. */
 export function AuthLayout({ title, subtitle, children, footer }: { title: string; subtitle: string; children: ReactNode; footer?: ReactNode }) {
-  const { ready, client } = useAuth();
+  const { ready, client, offline } = useAuth();
   return (
     <div className="grid min-h-dvh lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
       <aside className="grain relative isolate hidden overflow-hidden lg:block">
@@ -37,7 +39,11 @@ export function AuthLayout({ title, subtitle, children, footer }: { title: strin
           </div>
           <h1 className="headline text-5xl">{title}</h1>
           <p className="mt-3 text-sm text-muted">{subtitle}</p>
-          {ready && !client ? (
+          {offline ? (
+            <div className="mt-8">
+              <ErrorBox retry={() => location.reload()}>{UNREACHABLE}</ErrorBox>
+            </div>
+          ) : ready && !client ? (
             <div className="mt-8 rounded-xl border border-warn/30 bg-warn/8 p-4 text-sm text-warn">
               Sign-in isn't set up on this server yet. Add <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> to{" "}
               <code>.env</code>, then restart it.

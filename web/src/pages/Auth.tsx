@@ -1,20 +1,12 @@
 import { Eye, EyeOff, MailCheck } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { AuthLayout, GoogleButton } from "../components/AuthLayout";
-import { Button, ErrorBox, Field, Loading, useToast } from "../components/ui";
+import { Button, ErrorBox, Field } from "../components/ui";
 import { useAuth } from "../lib/auth";
-
-/** Supabase's messages, in plainer words. */
-function plain(message: string) {
-  const m = message.toLowerCase();
-  if (m.includes("invalid login credentials")) return "That email and password don't match. Try again, or reset your password.";
-  if (m.includes("already registered")) return "There's already an account with this email. Sign in instead.";
-  if (m.includes("email not confirmed")) return "Confirm your email first: open the link we sent you.";
-  if (m.includes("rate limit") || m.includes("for security purposes")) return "Too many tries. Wait a minute, then try again.";
-  if (m.includes("weak") || m.includes("at least")) return "Choose a longer password, with at least 8 characters.";
-  return message;
-}
+import { ApiError } from "../lib/api";
+import { looksLikeEmail, signInProblem, TAKEN } from "../lib/supabase";
+import { useForm } from "../lib/useForm";
 
 function PasswordInput({ value, onChange, autoComplete }: { value: string; onChange: (v: string) => void; autoComplete: string }) {
   const [show, setShow] = useState(false);
@@ -50,32 +42,17 @@ function Sent({ children }: { children: ReactNode }) {
   );
 }
 
-function useForm() {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const run = (work: () => Promise<string | null | undefined>) => async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const problem = await work();
-      if (problem) setError(plain(problem));
-    } catch {
-      setError("Can't reach the sign-in service. Check your connection.");
-    }
-    setBusy(false);
-  };
-  return { busy, error, run };
-}
-
 export function Login() {
-  const { client } = useAuth();
+  const { client, notice } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const { busy, error, run } = useForm();
 
   // Once signed in, the page swaps itself for the dashboard (see GuestOnly in App)
-  const submit = run(async () => (await client!.auth.signInWithPassword({ email, password })).error?.message);
+  const submit = run(async () => {
+    const { error } = await client!.auth.signInWithPassword({ email, password });
+    if (error) return signInProblem(error);
+  });
 
   return (
     <AuthLayout
@@ -90,20 +67,19 @@ export function Login() {
         </>
       }
     >
+      {notice && !error && (
+        <p role="status" className="mb-6 rounded-xl border border-warn/30 bg-warn/8 px-4 py-3 text-sm text-warn">
+          {notice}
+        </p>
+      )}
       <GoogleButton label="Continue with Google" />
       <form onSubmit={submit} className="space-y-4">
         <Field label="Email">
           <input className="field" type="email" autoComplete="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
         </Field>
-        <div>
-          <div className="mb-1.5 flex items-center justify-between text-sm">
-            <span className="font-medium">Password</span>
-            <Link to="/forgot-password" className="text-muted hover:text-accent">
-              Forgot password?
-            </Link>
-          </div>
+        <Field label="Password">
           <PasswordInput value={password} onChange={setPassword} autoComplete="current-password" />
-        </div>
+        </Field>
         {error && <ErrorBox>{error}</ErrorBox>}
         <Button type="submit" size="lg" busy={busy} className="w-full">
           Sign in
@@ -118,17 +94,19 @@ export function Signup() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [checkInbox, setCheckInbox] = useState(false);
-  const { busy, error, run } = useForm();
+  const { busy, error, fields, run } = useForm("email");
 
   const submit = run(async () => {
+    if (!looksLikeEmail(email)) throw new ApiError("", { email: "Enter your full email address, such as name@gmail.com." });
     const { data, error } = await client!.auth.signUp({
       email,
       password,
       options: { emailRedirectTo: `${location.origin}/onboarding` },
     });
-    if (error) return error.message;
+    if (error) return signInProblem(error);
+    // For an address that already has an account, Supabase sends nothing and only shows it by an empty list
+    if (data.user?.identities?.length === 0) throw new ApiError("", { email: TAKEN });
     if (!data.session) setCheckInbox(true); // the project asks new users to confirm their email first
-    return null;
   });
 
   return (
@@ -152,7 +130,7 @@ export function Signup() {
         <>
           <GoogleButton label="Sign up with Google" />
           <form onSubmit={submit} className="space-y-4">
-            <Field label="Work email">
+            <Field label="Work email" error={fields.email}>
               <input className="field" type="email" autoComplete="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
             </Field>
             <Field label="Password" hint="At least 8 characters.">
@@ -164,100 +142,6 @@ export function Signup() {
             </Button>
           </form>
         </>
-      )}
-    </AuthLayout>
-  );
-}
-
-export function ForgotPassword() {
-  const { client } = useAuth();
-  const [email, setEmail] = useState("");
-  const [sent, setSent] = useState(false);
-  const { busy, error, run } = useForm();
-
-  const submit = run(async () => {
-    const { error } = await client!.auth.resetPasswordForEmail(email, { redirectTo: `${location.origin}/reset-password` });
-    if (error) return error.message;
-    setSent(true);
-    return null;
-  });
-
-  return (
-    <AuthLayout
-      title="Reset password"
-      subtitle="We'll email you a link to choose a new one."
-      footer={
-        <>
-          Remembered it?{" "}
-          <Link to="/login" className="link">
-            Sign in
-          </Link>
-        </>
-      }
-    >
-      {sent ? (
-        <Sent>
-          If there's an account for <strong>{email}</strong>, a reset link is on its way. It works once, so use the newest email if you asked
-          more than once.
-        </Sent>
-      ) : (
-        <form onSubmit={submit} className="space-y-4">
-          <Field label="Email">
-            <input className="field" type="email" autoComplete="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
-          </Field>
-          {error && <ErrorBox>{error}</ErrorBox>}
-          <Button type="submit" size="lg" busy={busy} className="w-full">
-            Send reset link
-          </Button>
-        </form>
-      )}
-    </AuthLayout>
-  );
-}
-
-export function ResetPassword() {
-  const { client, ready, session } = useAuth();
-  const navigate = useNavigate();
-  const toast = useToast();
-  const [password, setPassword] = useState("");
-  const [again, setAgain] = useState("");
-  const { busy, error, run } = useForm();
-
-  // The link in the email signs the person in for this one purpose, so a session means it worked
-  const submit = run(async () => {
-    if (password !== again) return "The two passwords don't match.";
-    const { error } = await client!.auth.updateUser({ password });
-    if (error) return error.message;
-    toast("Password changed. You're signed in.");
-    navigate("/app", { replace: true });
-    return null;
-  });
-
-  return (
-    <AuthLayout title="New password" subtitle="Choose a new password for your account.">
-      {!ready ? (
-        <Loading />
-      ) : !session ? (
-        <ErrorBox>
-          This reset link has expired or was already used.{" "}
-          <Link to="/forgot-password" className="font-semibold underline">
-            Send a new one
-          </Link>
-          .
-        </ErrorBox>
-      ) : (
-        <form onSubmit={submit} className="space-y-4">
-          <Field label="New password" hint="At least 8 characters.">
-            <PasswordInput value={password} onChange={setPassword} autoComplete="new-password" />
-          </Field>
-          <Field label="Type it again">
-            <PasswordInput value={again} onChange={setAgain} autoComplete="new-password" />
-          </Field>
-          {error && <ErrorBox>{error}</ErrorBox>}
-          <Button type="submit" size="lg" busy={busy} className="w-full">
-            Save password
-          </Button>
-        </form>
       )}
     </AuthLayout>
   );

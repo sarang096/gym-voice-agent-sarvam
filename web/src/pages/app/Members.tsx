@@ -1,13 +1,14 @@
 import { Ban, LogOut, MessageCircle, Phone, PhoneCall, Plus, Search, Sparkles, Unlock } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ContactRow } from "../../components/calls";
 import { Badge, Button, Card, Check, Chips, Confirm, Empty, ErrorBox, Field, Loading, Modal, PageTitle, useToast } from "../../components/ui";
-import { api } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { addDays, agoText, day, daysUntil, dueText, money, todayIn, why, type Tone } from "../../lib/format";
+import { addDays, agoText, day, daysUntil, dueText, midSentence, money, todayIn, why, type Tone } from "../../lib/format";
 import type { Contact, Decision, Member, Plan } from "../../lib/types";
 import { useData, useDebounced } from "../../lib/useData";
+import { useForm } from "../../lib/useForm";
 
 type Filter = "all" | "new" | "due" | "ended" | "hold" | "out" | "left";
 
@@ -25,14 +26,6 @@ export function Avatar({ name, big }: { name: string; big?: boolean }) {
     </span>
   );
 }
-
-/** "9876543210" and "91 98765 43210" both become +919876543210. */
-const normalPhone = (v: string) => {
-  const d = v.replace(/[\s()-]/g, "");
-  if (/^\d{10}$/.test(d)) return `+91${d}`;
-  if (/^91\d{10}$/.test(d)) return `+${d}`;
-  return d;
-};
 
 function memberState(m: Member, days: number): [string, Tone] {
   if (m.opted_out) return ["Opted out", "bad"];
@@ -58,6 +51,11 @@ export default function Members() {
   const [filter, setFilter] = useState<Filter>("all");
   const list = useData<Member[]>(`/members?limit=500${query ? `&q=${encodeURIComponent(query)}` : ""}`);
   const plans = useData<Plan[]>("/plans");
+  const error = list.error || plans.error;
+  const reload = () => {
+    list.reload();
+    plans.reload();
+  };
 
   const rows = (list.data ?? []).map((m) => ({ m, days: daysUntil(m.expiry_date, gym.timezone) }));
   const test: Record<Filter, (r: { m: Member; days: number }) => boolean> = {
@@ -105,8 +103,8 @@ export default function Members() {
         </label>
       </div>
 
-      {list.error ? (
-        <ErrorBox retry={list.reload}>{list.error}</ErrorBox>
+      {error ? (
+        <ErrorBox retry={reload}>{error}</ErrorBox>
       ) : !list.data ? (
         <Loading />
       ) : !list.data.length && !query ? (
@@ -191,9 +189,9 @@ export default function Members() {
       )}
 
       {id && <MemberPanel key={id} id={Number(id)} plans={plans.data ?? []} onChange={list.reload} onClose={() => navigate("/app/members")} />}
-      {params.get("add") && (
+      {params.get("add") && plans.data && (
         <AddMember
-          plans={plans.data ?? []}
+          plans={plans.data}
           startNew={params.get("add") === "new"}
           onClose={() => setParams({})}
           onAdded={(m) => {
@@ -215,21 +213,38 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
   const can = useData<Record<string, Decision>>(`/members/${id}/can-contact`);
   const [confirm, setConfirm] = useState<"optout" | "left" | null>(null);
   const [busy, setBusy] = useState("");
-  const [desk, setDesk] = useState<{ expiry_date: string; plan_id: number } | null>(null);
+  const [desk, setDesk] = useState(false);
 
-  async function act(name: string, path: string, method: string, body?: unknown, done?: string) {
+  async function change(path: string, method: string, body?: unknown, done?: string) {
+    await api(path, method, body);
+    if (done) toast(done);
+    member.reload();
+    history.reload();
+    can.reload();
+    onChange();
+  }
+
+  /** For the buttons and boxes that save with one click. */
+  async function act(name: string, ...what: Parameters<typeof change>) {
     setBusy(name);
     try {
-      await api(path, method, body);
-      if (done) toast(done);
-      member.reload();
-      history.reload();
-      can.reload();
-      onChange();
+      await change(...what);
     } catch (e) {
-      toast((e as Error).message, false);
+      toast(errorText(e), false);
+      can.reload(); // the rules may have changed since the panel was opened
     }
     setBusy("");
+  }
+
+  async function remove(name: string) {
+    try {
+      await api(`/members/${id}/left`, "POST");
+      toast(`${name} was removed`);
+      onChange();
+      onClose();
+    } catch (e) {
+      toast(errorText(e), false);
+    }
   }
 
   const m = member.data;
@@ -239,12 +254,11 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
   const firstName = m?.name.split(" ")[0];
   const today = todayIn(gym.timezone);
   const saidYes = m?.settled === "awaiting_payment";
-  const planEnd = (planId: number) => addDays(today, plans.find((p) => p.id === planId)?.duration_days ?? 30);
 
   return (
     <Modal title={isNew ? "Wants to join" : "Member"} side onClose={onClose}>
       {member.error ? (
-        <ErrorBox>{member.error}</ErrorBox>
+        <ErrorBox retry={member.reload}>{member.error}</ErrorBox>
       ) : !m ? (
         <Loading />
       ) : (
@@ -304,7 +318,7 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
           {m.settled && !m.opted_out && (
             <div className="rounded-xl border border-good/25 bg-good/8 p-4 text-sm">
               <p className="font-semibold text-good">
-                {isNew ? "They gave an answer" : "This renewal is settled"}: {why(m.settled).toLowerCase()}
+                {isNew ? "They gave an answer" : "This renewal is settled"}: {midSentence(why(m.settled))}
               </p>
               <p className="mt-1 text-text/70">
                 {!isNew ? (
@@ -333,7 +347,12 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
             <Button className="w-full" size="lg" disabled={!voice?.allowed} busy={busy === "call"} onClick={() => act("call", "/contacts", "POST", { member_id: id, channel: "voice" }, `Calling ${firstName} in a moment`)}>
               <PhoneCall className="size-4.5" /> Call now
             </Button>
-            {voice && !voice.allowed && <p className="mt-2 text-center text-xs text-muted">Can't call right now: {why(voice.code).toLowerCase()}.</p>}
+            {voice && !voice.allowed && <p className="mt-2 text-center text-xs text-muted">Can't call right now: {midSentence(why(voice.code))}.</p>}
+            {can.error && (
+              <div className="mt-2">
+                <ErrorBox retry={can.reload}>{can.error}</ErrorBox>
+              </div>
+            )}
           </div>
 
           <section className="rounded-xl border border-line p-4">
@@ -343,48 +362,21 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
                 <p className="text-xs text-muted">{isNew ? "Set their plan, and they become a member." : "Set the new end date, so the reminder calls stop."}</p>
               </div>
               {!desk && (
-                <Button size="sm" variant="secondary" onClick={() => setDesk({ expiry_date: isNew ? planEnd(m.plan_id) : m.expiry_date, plan_id: m.plan_id })}>
+                <Button size="sm" variant="secondary" onClick={() => setDesk(true)}>
                   {isNew ? "They joined" : "Update"}
                 </Button>
               )}
             </div>
             {desk && (
-              <form
-                className="mt-4 grid gap-3 sm:grid-cols-2"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  await act("desk", `/members/${id}`, "PATCH", isNew ? { ...desk, status: "active" } : desk, isNew ? `${firstName} is now a member` : "Plan updated");
-                  setDesk(null);
+              <DeskForm
+                m={m}
+                plans={plans}
+                onClose={() => setDesk(false)}
+                onSave={async (paid) => {
+                  await change(`/members/${id}`, "PATCH", isNew ? { ...paid, status: "active" } : paid, isNew ? `${firstName} is now a member` : "Plan updated");
+                  setDesk(false);
                 }}
-              >
-                <Field label="Plan">
-                  <select
-                    className="field"
-                    value={desk.plan_id}
-                    onChange={(e) => setDesk({ plan_id: Number(e.target.value), expiry_date: isNew ? planEnd(Number(e.target.value)) : desk.expiry_date })}
-                  >
-                    {/* nobody renews to a plan for new members */}
-                    {plans
-                      .filter((p) => isNew || !p.new_members_only || p.id === m.plan_id)
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} · {money(p.price)}
-                        </option>
-                      ))}
-                  </select>
-                </Field>
-                <Field label={isNew ? "Ends on" : "New end date"}>
-                  <input className="field" type="date" required value={desk.expiry_date} onChange={(e) => setDesk({ ...desk, expiry_date: e.target.value })} />
-                </Field>
-                <div className="flex gap-2 sm:col-span-2">
-                  <Button type="submit" size="sm" busy={busy === "desk"}>
-                    {isNew ? "Make them a member" : "Save"}
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => setDesk(null)}>
-                    Cancel
-                  </Button>
-                </div>
-              </form>
+              />
             )}
           </section>
 
@@ -405,7 +397,11 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
 
           <section>
             <h4 className="mb-3 text-sm font-semibold">Calls and messages</h4>
-            {history.data?.length ? (
+            {history.error ? (
+              <ErrorBox retry={history.reload}>{history.error}</ErrorBox>
+            ) : !history.data ? (
+              <Loading />
+            ) : history.data.length ? (
               <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line">
                 {history.data.map((c) => (
                   <ContactRow key={c.id} c={c} showMember={false} />
@@ -417,9 +413,9 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
           </section>
 
           <section className="flex flex-wrap gap-2 border-t border-line pt-5">
-            {m.status !== "left" && (!isNew || !m.settled || saidYes) && (
+            {(!isNew || !m.settled || saidYes) && (
               <Button size="sm" variant="ghost" onClick={() => setConfirm("left")}>
-                <LogOut className="size-4" /> {isNew ? "Not joining" : "Mark as left"}
+                <LogOut className="size-4" /> {isNew ? "Not joining" : m.status === "left" ? "Remove from the list" : "They left"}
               </Button>
             )}
             {!m.opted_out && (
@@ -443,15 +439,60 @@ function MemberPanel({ id, plans, onChange, onClose }: { id: number; plans: Plan
       )}
       {confirm === "left" && m && (
         <Confirm
-          title={isNew ? "Not joining?" : "Mark as left?"}
-          confirm={isNew ? "Yes, stop calling" : "Mark as left"}
+          title={isNew ? "Not joining?" : `Remove ${m.name}?`}
+          confirm={isNew ? "Yes, stop calling" : "Yes, remove them"}
           onClose={() => setConfirm(null)}
-          onConfirm={() => act("left", `/members/${id}/left`, "POST", undefined, isNew ? `No more calls to ${firstName} about joining` : `${m.name} marked as left`)}
+          onConfirm={() => (isNew ? act("left", `/members/${id}/left`, "POST", undefined, `No more calls to ${firstName} about joining`) : remove(m.name))}
         >
-          Any waiting calls for {m.name} are cancelled, and no new ones are made.{isNew && " If they ask again later, you can restart it here."}
+          {isNew
+            ? `Any waiting calls for ${m.name} are cancelled, and no new ones are made. If they ask again later, you can restart it here.`
+            : `${m.name} is deleted with their calls, transcripts, offers and payments, and this can't be undone. After that, the number can be used for someone else.`}
         </Confirm>
       )}
     </Modal>
+  );
+}
+
+/** They paid at the front desk: a member's new end date, or the first plan of someone new. */
+function DeskForm({ m, plans, onSave, onClose }: { m: Member; plans: Plan[]; onSave: (paid: { plan_id: number; expiry_date: string }) => Promise<void>; onClose: () => void }) {
+  const { me } = useAuth();
+  const isNew = m.status === "new";
+  const firstEnd = (planId: number) => addDays(todayIn(me!.gym!.timezone), plans.find((p) => p.id === planId)?.duration_days ?? 30);
+  const [paid, setPaid] = useState({ plan_id: m.plan_id, expiry_date: isNew ? firstEnd(m.plan_id) : m.expiry_date });
+  const { busy, error, fields, run } = useForm("plan_id", "expiry_date");
+
+  return (
+    <form className="mt-4 grid gap-3 sm:grid-cols-2" onSubmit={run(() => onSave(paid))}>
+      <Field label="Plan" error={fields.plan_id}>
+        <select
+          className="field"
+          value={paid.plan_id}
+          onChange={(e) => setPaid({ plan_id: Number(e.target.value), expiry_date: isNew ? firstEnd(Number(e.target.value)) : paid.expiry_date })}
+        >
+          {plans.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name} · {money(p.price)}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <Field label={isNew ? "Ends on" : "New end date"} error={fields.expiry_date}>
+        <input className="field" type="date" required value={paid.expiry_date} onChange={(e) => setPaid({ ...paid, expiry_date: e.target.value })} />
+      </Field>
+      {error && (
+        <div className="sm:col-span-2">
+          <ErrorBox>{error}</ErrorBox>
+        </div>
+      )}
+      <div className="flex gap-2 sm:col-span-2">
+        <Button type="submit" size="sm" busy={busy}>
+          {isNew ? "Make them a member" : "Save"}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onClose}>
+          Cancel
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -468,26 +509,17 @@ function AddMember({ plans, startNew, onClose, onAdded }: { plans: Plan[]; start
     consent_voice: false,
     consent_whatsapp: false,
   });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, fields, run } = useForm("name", "phone", "plan_id", "expiry_date", "visits_last_30_days");
   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
-  // someone new starts with the plan made for them, a member with a regular one
-  const planId = form.plan_id || (plans.find((p) => Boolean(p.new_members_only) === isNew) ?? plans[0])?.id || 0;
+  // someone new is offered a plan for the whole day first, not the off-peak one
+  const planId = form.plan_id || ((isNew && plans.find((p) => !p.off_peak)) || plans[0])?.id || 0;
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const { expiry_date, visits_last_30_days, ...person } = { ...form, name: form.name.trim(), phone: normalPhone(form.phone), plan_id: planId };
-      const m = await api<Member>("/members", "POST", isNew ? { ...person, status: "new" } : { ...person, expiry_date, visits_last_30_days });
-      toast(`${m.name} added`);
-      onAdded(m);
-    } catch (err) {
-      setError((err as Error).message);
-    }
-    setBusy(false);
-  }
+  const submit = run(async () => {
+    const { expiry_date, visits_last_30_days, ...person } = { ...form, name: form.name.trim(), plan_id: planId };
+    const m = await api<Member>("/members", "POST", isNew ? { ...person, status: "new" } : { ...person, expiry_date, visits_last_30_days });
+    toast(`${m.name} added`);
+    onAdded(m);
+  });
 
   return (
     <Modal title={isNew ? "Add someone who wants to join" : "Add member"} onClose={onClose}>
@@ -504,14 +536,14 @@ function AddMember({ plans, startNew, onClose, onAdded }: { plans: Plan[]; start
           ]}
         />
         {isNew && <p className="text-sm text-muted">For someone who asked about joining. The agent calls them about it, and they become a member once you mark their plan as paid.</p>}
-        <Field label="Name">
+        <Field label="Name" error={fields.name}>
           <input className="field" required autoFocus value={form.name} onChange={(e) => set({ name: e.target.value })} />
         </Field>
-        <Field label="Mobile number" hint="Ten digits are taken as an Indian number. Otherwise start with + and the country code.">
+        <Field label="Mobile number" hint="Ten digits are taken as an Indian number. Otherwise start with + and the country code." error={fields.phone}>
           <input className="field" type="tel" required inputMode="tel" placeholder="98765 43210" value={form.phone} onChange={(e) => set({ phone: e.target.value })} />
         </Field>
         <div className={isNew ? "" : "grid gap-4 sm:grid-cols-2"}>
-          <Field label={isNew ? "Plan to offer first" : "Plan"} hint={isNew && "The agent can tell them about your other plans too, if they ask."}>
+          <Field label={isNew ? "Plan to offer first" : "Plan"} hint={isNew && "The agent can tell them about your other plans too, if they ask."} error={fields.plan_id}>
             <select className="field" value={planId} onChange={(e) => set({ plan_id: Number(e.target.value) })}>
               {plans.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -522,13 +554,13 @@ function AddMember({ plans, startNew, onClose, onAdded }: { plans: Plan[]; start
             </select>
           </Field>
           {!isNew && (
-            <Field label="Plan ends on">
+            <Field label="Plan ends on" error={fields.expiry_date}>
               <input className="field" type="date" required value={form.expiry_date} onChange={(e) => set({ expiry_date: e.target.value })} />
             </Field>
           )}
         </div>
         {!isNew && (
-          <Field label="Visits in the last 30 days" hint="Regulars can be offered a longer plan.">
+          <Field label="Visits in the last 30 days" hint="Regulars can be offered a longer plan." error={fields.visits_last_30_days}>
             <input className="field" type="number" min={0} max={60} value={form.visits_last_30_days} onChange={(e) => set({ visits_last_30_days: Number(e.target.value) })} />
           </Field>
         )}

@@ -4,7 +4,7 @@ import { AppShell } from "./components/AppShell";
 import { useSpotlight } from "./components/effects";
 import { Button, buttonClass, ErrorBox } from "./components/ui";
 import { useAuth } from "./lib/auth";
-import { ForgotPassword, Login, ResetPassword, Signup } from "./pages/Auth";
+import { Login, Signup } from "./pages/Auth";
 import Landing from "./pages/Landing";
 
 // The dashboard is fetched only when an owner opens it, so the home page loads fast.
@@ -84,8 +84,6 @@ export default function App() {
       <Route path="/" element={<Landing />} />
       <Route path="/login" element={<GuestOnly><Login /></GuestOnly>} />
       <Route path="/signup" element={<GuestOnly><Signup /></GuestOnly>} />
-      <Route path="/forgot-password" element={<GuestOnly><ForgotPassword /></GuestOnly>} />
-      <Route path="/reset-password" element={<ResetPassword />} />
       <Route path="/onboarding" element={<SignedIn needGym={false}><Onboarding /></SignedIn>} />
       <Route path="/app" element={<SignedIn needGym><AppShell /></SignedIn>}>
         <Route index element={<Overview />} />

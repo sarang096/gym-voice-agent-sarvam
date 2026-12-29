@@ -5,7 +5,7 @@ can never see another gym's members, calls or opt-outs."""
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import ForeignKey, MetaData, String, Text, UniqueConstraint, create_engine, false
+from sqlalchemy import ForeignKey, MetaData, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import settings
@@ -49,9 +49,9 @@ class Gym(Base):
         return {int(d) for d in self.allowed_weekdays.split(",") if d.strip()}
 
 
-class GymUser(Base):
+class GymOwner(Base):
     """A Supabase Auth login that can run a gym. One gym per login; a gym can have several."""
-    __tablename__ = "gym_users"
+    __tablename__ = "gym_owners"
     user_id: Mapped[str] = mapped_column(primary_key=True)  # the "sub" in the Supabase token
     gym_id: Mapped[int] = mapped_column(ForeignKey("gyms.id"), index=True)
     email: Mapped[str]
@@ -70,8 +70,6 @@ class Plan(Base):
     max_discount_pct: Mapped[int] = mapped_column(default=0)
     # What the plan includes, in the owner's words. The agent explains the plan from this.
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
-    # For someone's first plan at the gym: members are never offered it, and nobody can renew it.
-    new_members_only: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class Member(Base):
@@ -134,7 +132,7 @@ class Contact(Base):
     campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id"), index=True)
     channel: Mapped[str]  # voice | whatsapp
     purpose: Mapped[str]  # renewal | joining | requested_callback | follow_up (WhatsApp, after a call)
-    # queued -> sending -> sent -> in_progress -> ended (hung up, line free) -> completed | no_answer | failed
+    # queued -> sending -> sent -> in_progress (the agent used a function) -> completed | no_answer | failed
     # queued -> skipped (rules said no) ; sending -> not_sent (provider rejected it)
     status: Mapped[str] = mapped_column(default="queued", index=True)
     note: Mapped[str | None]
@@ -157,7 +155,7 @@ class Offer(Base):
     gym_id: Mapped[int] = mapped_column(ForeignKey("gyms.id"), index=True)
     contact_id: Mapped[str] = mapped_column(ForeignKey("contacts.id"), index=True)
     member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
-    kind: Mapped[str]  # plan | freeze | trainer_session
+    kind: Mapped[str]  # always plan
     plan_id: Mapped[int | None] = mapped_column(ForeignKey("plans.id"))
     final_price: Mapped[int] = mapped_column(default=0)
     description: Mapped[str]
