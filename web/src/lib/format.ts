@@ -41,8 +41,8 @@ export type Tone = "good" | "warn" | "bad" | "info" | "muted" | "accent";
 export const STATUS: Record<string, [string, Tone]> = {
   queued: ["Waiting", "muted"],
   sending: ["Dialling", "info"],
-  sent: ["Ringing", "info"],
-  in_progress: ["On the call", "accent"],
+  sent: ["On call", "accent"],
+  in_progress: ["On call", "accent"],
   completed: ["Completed", "good"],
   no_answer: ["No answer", "warn"],
   failed: ["Failed", "bad"],

@@ -2,13 +2,12 @@
 import logging
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import optout, policy
 from .channels.registry import get_channel
 from .dispatcher import enqueue
-from .models import Contact, InboundMessage, Member, utcnow
+from .models import Contact, Member, utcnow
 from .offers import describe, plans_for
 
 log = logging.getLogger("inbound")
@@ -24,17 +23,6 @@ def find_member(db: Session, phone: str, channel: str) -> Member | None:
         Contact.member_id.in_([m.id for m in members]), Contact.channel == channel, Contact.sent_at.is_not(None))
         .order_by(Contact.sent_at.desc()).limit(1))
     return next((m for m in members if m.id == last), members[0])
-
-
-def already_seen(db: Session, channel: str, provider_id: str, member: Member | None, text: str) -> bool:
-    db.add(InboundMessage(gym_id=member and member.gym_id, channel=channel, provider_id=provider_id,
-                          member_id=member and member.id, text=text))
-    try:
-        db.flush()
-        return False
-    except IntegrityError:
-        db.rollback()
-        return True
 
 
 def request_callback(db: Session, member: Member, when=None) -> str:
@@ -87,10 +75,8 @@ def respond(db: Session, member: Member, channel: str, text: str) -> str | None:
     return "Thanks, the gym team can see your message. You can send OFFERS, CALL ME or STOP."
 
 
-def handle(db: Session, channel: str, provider_id: str, member: Member | None, text: str,
-           phone: str | None = None) -> None:
-    if already_seen(db, channel, provider_id, member, text):
-        return
+def handle(db: Session, channel: str, member: Member | None, text: str, phone: str | None = None) -> None:
+    """Acts on a message without keeping it. A provider that sends one twice changes nothing the second time."""
     reply = None
     if member:
         if channel == "whatsapp":

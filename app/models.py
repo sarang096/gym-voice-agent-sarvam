@@ -5,7 +5,7 @@ can never see another gym's members, calls or opt-outs."""
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import ForeignKey, MetaData, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import ForeignKey, MetaData, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import settings
@@ -183,19 +183,6 @@ class Heartbeat(Base):
     __tablename__ = "heartbeats"
     name: Mapped[str] = mapped_column(primary_key=True)
     at: Mapped[datetime]
-
-
-class InboundMessage(Base):
-    """Everything members send us. The unique key also drops provider retries."""
-    __tablename__ = "inbound_messages"
-    __table_args__ = (UniqueConstraint("channel", "provider_id"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    gym_id: Mapped[int | None] = mapped_column(ForeignKey("gyms.id"), index=True)  # None: not a member
-    channel: Mapped[str]
-    provider_id: Mapped[str] = mapped_column(String(200))
-    member_id: Mapped[int | None] = mapped_column(ForeignKey("members.id"))
-    text: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
 def locked(query):

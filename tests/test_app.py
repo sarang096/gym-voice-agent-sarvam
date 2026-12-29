@@ -476,7 +476,6 @@ def test_opt_out_survives_delete_and_reimport():
     add()
     whatsapp("STOP")
     with SessionLocal() as db:
-        db.query(models.InboundMessage).delete()
         db.delete(db.get(Member, 1))
         db.commit()
     add()
@@ -1130,8 +1129,7 @@ def test_a_member_who_left_is_removed_and_frees_the_number(ch):
     assert client.post("/api/members/1/left", headers=OWNER).status_code == 200
     assert client.get("/api/members", headers=OWNER).json() == client.get("/api/calls", headers=OWNER).json() == []
     with SessionLocal() as db:
-        for table in (models.Offer, models.InboundMessage):
-            assert not db.scalars(select(table)).all()
+        assert not db.scalars(select(models.Offer)).all()
         assert db.scalars(select(models.ConsentEvent)).all()
     again = client.post("/api/members", headers=OWNER, json=ASHA)
     assert again.status_code == 201 and again.json()["opted_out"] is True  # their "stop" outlives the removal
@@ -1430,12 +1428,14 @@ def test_consent_history_is_kept():
         assert [(e.event, e.gym_id) for e in events] == [("opted_out", 1), ("opted_in", 1)]
 
 
-def test_old_conversations_are_wiped_but_opt_out_stays():
-    add()
+def test_old_conversations_are_wiped_but_opt_out_stays(ch):
+    add(), add(n=2)
+    cid = start_call(2)
+    call_over(cid, said=[("user", "I will think about it")])
     whatsapp("STOP")
     dispatcher.purge(datetime.now() + timedelta(days=settings.retention_days + 2))
     with SessionLocal() as db:
-        assert db.scalar(select(models.InboundMessage)).text == "[deleted]"
+        assert db.get(Contact, cid).transcript == "[deleted]"
     assert why() == "opted_out"
 
 

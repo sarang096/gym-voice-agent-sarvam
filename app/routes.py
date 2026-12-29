@@ -18,7 +18,7 @@ from . import calls, errors, gyms, inbound, optout, policy, security
 from .channels import sarvam
 from .config import settings
 from .dispatcher import LIVE, enqueue, live_calls
-from .models import (Campaign, Contact, Gym, GymOwner, InboundMessage, Member, Offer, Plan, SessionLocal, Suppression,
+from .models import (Campaign, Contact, Gym, GymOwner, Member, Offer, Plan, SessionLocal, Suppression,
                      locked, new_id, utcnow)
 from .offers import accept, describe, explain, explain_offer, mark_paid, offer_for_plan, offers_for, other_plans
 
@@ -352,7 +352,7 @@ def owner_opt_out(member_id: int, gym: Gym = Depends(current_gym), db: Session =
 @owner.post("/members/{member_id}/left")
 def member_left(member_id: int, gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     """Someone new decided not to join: they stay on the list, and can ask again later. A member who left is removed
-    with their calls, offers and messages, so the number is free for someone else. The do-not-contact list and the
+    with their calls and offers, so the number is free for someone else. The do-not-contact list and the
     record of permissions are kept by phone number, so removing someone never undoes a "don't call me"."""
     m = find(db, Member, member_id, gym)
     if m.status == "new":
@@ -362,7 +362,7 @@ def member_left(member_id: int, gym: Gym = Depends(current_gym), db: Session = D
     db.scalar(locked(select(Member).where(Member.id == m.id)))  # so no call can start while we look
     if live_calls(db, utcnow(), member_id=m.id):
         raise HTTPException(409, f"{m.name} is on a call right now. Try again when it's over.")
-    for table in (Offer, Contact, InboundMessage):  # offers first, because they point to a call
+    for table in (Offer, Contact):  # offers first, because they point to a call
         db.execute(delete(table).where(table.member_id == m.id))
     db.delete(m)
     db.commit()
@@ -536,15 +536,11 @@ def stats(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
 @owner.get("/needs-attention")
 def needs_attention(gym: Gym = Depends(current_gym), db: Session = Depends(get_db)):
     held = db.scalars(select(Member).where(Member.gym_id == gym.id, Member.on_hold_reason.is_not(None))).all()
-    recent = db.scalars(select(InboundMessage).where(InboundMessage.gym_id == gym.id)
-                        .order_by(InboundMessage.id.desc()).limit(50)).all()
     unpaid = db.execute(unpaid_offers(gym)).all()
     return {"on_hold": [member_view(db, m) for m in held],
             "awaiting_payment": [{"offer_id": o.id, "member_id": o.member_id, "member_name": name,
                                   "offer": o.description, "amount": o.final_price, "accepted_at": o.accepted_at}
-                                 for o, name in unpaid],
-            "recent_messages": [{"channel": i.channel, "member_id": i.member_id, "text": i.text, "at": i.created_at}
-                                for i in recent]}
+                                 for o, name in unpaid]}
 
 
 # --------------------------------------------- functions the agent calls mid-call
@@ -688,7 +684,7 @@ async def whatsapp_webhook(request: Request, x_hub_signature_256: str | None = H
                         or f"[{msg.get('type')}]"
                     phone = "+" + msg["from"]
                     with SessionLocal() as db:
-                        inbound.handle(db, "whatsapp", msg["id"], inbound.find_member(db, phone, "whatsapp"), text, phone)
+                        inbound.handle(db, "whatsapp", inbound.find_member(db, phone, "whatsapp"), text, phone)
 
     await run_in_threadpool(work)
     return {"ok": True}

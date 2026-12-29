@@ -1,4 +1,4 @@
-import { CircleDollarSign, MessageCircle, PauseCircle, Unlock } from "lucide-react";
+import { CircleDollarSign, PauseCircle, Unlock } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import dumbbell from "../../assets/photos/dumbbell.webp";
@@ -110,27 +110,6 @@ export default function Attention() {
           </Section>
         )}
 
-        {d.recent_messages.length > 0 && (
-          <Section icon={<MessageCircle className="size-5" />} title="Latest messages" count={d.recent_messages.length} hint="What members sent on WhatsApp. STOP and CALL ME are handled automatically.">
-            <ul className="divide-y divide-line border-t border-line">
-              {d.recent_messages.map((msg, i) => (
-                <li key={i} className="flex items-start justify-between gap-4 px-6 py-3.5 text-sm">
-                  <p className="min-w-0 flex-1 wrap-break-word">“{msg.text}”</p>
-                  <span className="shrink-0 text-xs text-muted">
-                    {msg.member_id ? (
-                      <Link to={`/app/members/${msg.member_id}`} className="hover:text-accent">
-                        Open member
-                      </Link>
-                    ) : (
-                      "Not a member"
-                    )}{" "}
-                    · {dateTime(msg.at, tz)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </Section>
-        )}
       </div>
 
       {paying && (

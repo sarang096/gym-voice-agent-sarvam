@@ -115,7 +115,7 @@ Each gym sets its own on its Settings page (`PATCH /api/gym`). A new gym starts 
 | Calls at once | 3, at most `MAX_CONCURRENT_CALLS` | `max_concurrent_calls` |
 | Consent | needed per channel | on each member |
 
-Platform-wide, in `.env`: transcripts and messages are wiped after `RETENTION_DAYS` (90), and
+Platform-wide, in `.env`: transcripts are wiped after `RETENTION_DAYS` (90), and
 `OUTBOUND_ENABLED=false` stops everything for every gym after a restart.
 
 A campaign runs for a number of the gym's calling days (`runs_for_days`). Someone who doesn't pick up is called again
@@ -168,7 +168,7 @@ There is no webhook to set up on Sarvam: the app sends its address along with ev
 of single calls, so each call also carries its own proof, made with `SARVAM_WEBHOOK_SECRET`. A result without it is refused.
 
 Sarvam reports a call only once, when it is over. Until the agent first uses one of its functions, the dashboard shows
-"Ringing". The transcript is in English, translated if someone spoke another language.
+"On call". The transcript is in English, translated if someone spoke another language.
 
 The agent is told to offer the plans your rules pick, and to read out the other plans at full price only when asked.
 A plan marked off-peak is always described as "off-peak hours only". Put the hours in the plan's name, for example

@@ -17,7 +17,7 @@ export function StatusBadge({ status, channel }: { status: string; channel: stri
   const [label, tone] = (channel === "whatsapp" && WHATSAPP[status]) || STATUS[status] || [status, "muted"];
   return (
     <Badge tone={tone}>
-      {isLive({ channel, status }) && <span className={`live-dot size-1.5 rounded-full ${status === "in_progress" ? "bg-accent" : "bg-info"}`} />}
+      {isLive({ channel, status }) && <span className={`live-dot size-1.5 rounded-full ${status === "sending" ? "bg-info" : "bg-accent"}`} />}
       {label}
     </Badge>
   );

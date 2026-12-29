@@ -118,5 +118,4 @@ export type Attention = {
     amount: number;
     accepted_at: string;
   }[];
-  recent_messages: { channel: string; member_id: number | null; text: string; at: string }[];
 };

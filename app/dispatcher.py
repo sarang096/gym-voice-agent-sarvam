@@ -12,7 +12,7 @@ from .channels.base import Rejected, RetryLater
 from .channels.registry import get_channel
 from .channels.sarvam import fetch_result
 from .config import settings
-from .models import Contact, Gym, Heartbeat, InboundMessage, Member, SessionLocal, locked, utcnow
+from .models import Contact, Gym, Heartbeat, Member, SessionLocal, locked, utcnow
 
 log = logging.getLogger("dispatcher")
 _lock = threading.Lock()
@@ -163,7 +163,6 @@ def purge(now: datetime | None = None) -> None:
     with SessionLocal() as db:
         db.execute(update(Contact).where(Contact.created_at < cutoff, Contact.transcript.is_not(None))
                    .values(transcript="[deleted]"))
-        db.execute(update(InboundMessage).where(InboundMessage.created_at < cutoff).values(text="[deleted]"))
         db.commit()
 
 
