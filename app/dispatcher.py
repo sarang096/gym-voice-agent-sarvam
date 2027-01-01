@@ -102,6 +102,25 @@ def process(db: Session, contact_id: str, now: datetime | None = None) -> bool:
     return healthy
 
 
+def take_turns(db: Session, rows: list) -> list:
+    """Round robin: everyone's oldest contact first, then everyone's second oldest, and so on, so a gym with a big
+    campaign can't hold up the others. Whoever had a turn longest ago starts. That is read from the database, so it
+    carries on fairly in the next tick, after a restart and across workers. Each channel takes its own turns.
+    Expects the rows oldest first."""
+    if not rows:
+        return []
+    last = {(channel, gym_id): at for channel, gym_id, at in db.execute(
+        select(Contact.channel, Contact.gym_id, func.max(Contact.sent_at))
+        .where(Contact.gym_id.in_({r.gym_id for r in rows})).group_by(Contact.channel, Contact.gym_id))}
+    place: dict[tuple, int] = {}
+    order = []
+    for r in rows:
+        queue = (r.channel, r.gym_id)
+        place[queue] = place.get(queue, 0) + 1
+        order.append((place[queue], last.get(queue) or datetime.min))  # never had a turn: goes first
+    return [r for _, r in sorted(zip(order, rows), key=lambda pair: pair[0])]  # a tie keeps the oldest first
+
+
 def tick(now: datetime | None = None) -> None:
     """Each gym has its own calling hours and call limit, so the queue never pauses for everyone:
     a contact waits while its own gym is closed or busy. These are quick skips only; _claim()
@@ -118,7 +137,7 @@ def tick(now: datetime | None = None) -> None:
         gyms = {g.id: g for g in db.scalars(select(Gym).where(Gym.id.in_({r.gym_id for r in rows})))}
         open_now = {g.id for g in gyms.values() if policy.in_contact_hours(g, now)}
         sent = 0
-        for cid, channel, gym_id in rows:
+        for cid, channel, gym_id in take_turns(db, rows):
             if channel in paused or gym_id not in open_now or (channel == "voice" and gym_id in busy):
                 continue
             if channel == "voice" and live_calls(db, now) >= settings.max_concurrent_calls:

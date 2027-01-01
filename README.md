@@ -82,6 +82,8 @@ Another gym's member, campaign or offer answers 404, exactly like one that doesn
 - All gyms share one WhatsApp number, so a reply goes to the gym that contacted that number last.
 - All gyms share one Sarvam account: `MAX_CONCURRENT_CALLS` caps calls at once across the whole platform,
   under each gym's own limit.
+- Gyms take turns for those lines (round robin): one call from each gym, its oldest first, then the next from each.
+  So a gym with 500 people queued doesn't hold up a gym with 5.
 - The migration turns on Row Level Security for every table, so nothing is readable through Supabase's
   public API with the anon key. Only this backend, which owns the tables, can read them.
 

@@ -993,9 +993,9 @@ def test_reply_goes_to_the_gym_that_messaged_them(ch):
     assert why(2) == "opted_out" and why(1) == "ok"
 
 
-@pytest.mark.parametrize("platform_cap,expected", [(10, (3, 3)), (4, (3, 1))])
+@pytest.mark.parametrize("platform_cap,expected", [(10, (3, 3)), (4, (2, 2))])
 def test_call_limits_per_gym_and_for_the_whole_platform(ch, monkeypatch, platform_cap, expected):
-    monkeypatch.setattr(settings, "max_concurrent_calls", platform_cap)  # all gyms share one Sarvam account
+    monkeypatch.setattr(settings, "max_concurrent_calls", platform_cap)  # all gyms share one Sarvam account, and take turns
     gym2 = second_gym()
     for n in range(1, 5):
         add(n=n), add(n=n + 10, gym=gym2)
@@ -1003,6 +1003,41 @@ def test_call_limits_per_gym_and_for_the_whole_platform(ch, monkeypatch, platfor
     dispatcher.tick(Clock.now)
     on_the_line = lambda g: sum(c.gym_id == g and c.status == "sent" for c in contacts())
     assert (on_the_line(1), on_the_line(gym2)) == expected
+
+
+def queue_up(*members):
+    """Queues members in the order given, one second apart, so "oldest" is never a tie."""
+    with SessionLocal() as db:
+        for i, n in enumerate(members):
+            c = dispatcher.enqueue(db, db.get(Member, n), "voice", "renewal")
+            c.created_at = NOON - timedelta(hours=1) + timedelta(seconds=i)
+        db.commit()
+
+
+def test_gyms_take_turns_and_each_sends_its_oldest_first(ch):
+    b, c = second_gym(), second_gym("u3", "Third")
+    for n, gym in ((1, 1), (2, 1), (3, 1), (4, b), (5, b), (6, c)):
+        add(n=n, gym=gym)
+    queue_up(1, 2, 3, 4, 5, 6)  # gym 1 queued everyone before the others
+    dispatcher.tick(Clock.now)
+    assert ch.sent == [1, 4, 6, 2, 5, 3]
+
+
+def test_the_turn_carries_on_when_only_one_line_is_free(ch, monkeypatch):
+    """With more gyms than lines, the same gyms must not go first every time."""
+    monkeypatch.setattr(settings, "max_concurrent_calls", 1)
+    b, c = second_gym(), second_gym("u3", "Third")
+    for n, gym in ((1, 1), (2, 1), (3, 1), (4, b), (5, b), (6, c)):
+        add(n=n, gym=gym)
+    queue_up(1, 2, 3, 4, 5, 6)
+    for _ in range(6):
+        dispatcher.tick(Clock.now)
+        with SessionLocal() as db:  # the call ends, and the line is free again
+            for call in db.scalars(select(Contact).where(Contact.status == "sent")):
+                call.status = "completed"
+            db.commit()
+        Clock.now += timedelta(minutes=1)
+    assert ch.sent == [1, 4, 6, 2, 5, 3]
 
 
 def test_closed_or_busy_gyms_are_skipped_without_locking_anything(ch, monkeypatch):
